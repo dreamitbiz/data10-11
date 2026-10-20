@@ -1,0 +1,994 @@
+/* Deep drawing 불량률 분석 — 순수 로직 (화면·저장소와 무관)
+   브라우저에서는 window.DDLogic, node 에서는 require('./logic.js') 로 씁니다.
+   기준 문서: docs/01_프로젝트_기획서.md (3장 데이터, 5장 기능, 8장 1단계)
+
+   흐름: 작업일보 엑셀 → detectColumns(머리행·열 찾기) → parseRows(행 → 작업 기록)
+        → mergeRecords(여러 파일 누적·중복 제거) → buildContext(기간·계절·압력 구간·금형 누적 작업량)
+        → trend(일별·월별) · groupBy(금형·소재·모델·작업자별) · findHotspots(불량이 몰린 조건)
+        · maintEffects(보수 전후) · dieStatus · analyze → buildAiPromptInfo · buildReport */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.DDLogic = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+
+  var SCHEMA_VERSION = 1;
+
+  /* ── 1. 열 이름 ────────────────────────────────────────────────
+     제출 글의 작업일보 항목: 작업일자 · 작업자 · Hydro press main 압력 · 쿠션 압력 · 금형 · 작업모델 · 소재 메이커 · 소재규격 · 작업수량 · 불량수량.
+     머리행 글자는 공백·괄호·가운데점·빗금을 빼고 소문자로 맞추고, 끝의 단위(bar·MPa·kgf/cm2·개 …)를 뗀 뒤 별칭과 비교합니다.
+     소재 로트·불량유형은 제출 글에 없지만(기획서 10장 ②④ 확인 중) 있으면 함께 읽습니다. */
+  var FIELDS = [
+    { id: 'date', label: '작업일자', req: true, aliases: ['작업일자', '작업일', '일자', '날짜', '생산일자', '작업날짜', 'date'] },
+    { id: 'worker', label: '작업자', req: false, aliases: ['작업자', '작업자명', '성명', '작업자이름', '담당자'] },
+    { id: 'main', label: 'Hydro press Main 압력', req: false, aliases: ['hydropressmain압력', 'hydropressmain', 'hydropress압력', 'main압력', '메인압력', '주압력', '프레스압력', 'press압력', 'main', 'mainpressure', 'hydro압력', '유압압력'] },
+    { id: 'cushion', label: '쿠션 압력', req: false, aliases: ['쿠션압력', '쿠션', '쿠션압', 'cushion압력', 'cushion', 'cushionpressure'] },
+    { id: 'die', label: '금형', req: true, aliases: ['금형', '금형번호', '금형no', '금형명', '금형코드', 'die', 'dieno', '다이'] },
+    { id: 'model', label: '작업모델', req: false, aliases: ['작업모델', '모델', '모델명', '제품', '제품명', '품번', '품명', '작업품번'] },
+    { id: 'maker', label: '소재 메이커', req: false, aliases: ['소재메이커', '메이커', '소재업체', '소재제조사', '제조사', 'maker', '소재maker', '공급사'] },
+    { id: 'spec', label: '소재규격', req: false, aliases: ['소재규격', '규격', '소재사양', '소재', 'spec', '재질규격', '재질'] },
+    { id: 'lot', label: '소재 로트', req: false, aliases: ['소재로트', '로트', 'lot', 'lotno', '로트번호', '소재lot', 'heatno', '히트번호', 'coilno', '코일번호'] },
+    { id: 'qty', label: '작업수량', req: true, aliases: ['작업수량', '생산수량', '투입수량', '작업량', '수량', '총수량', '생산량'] },
+    { id: 'defect', label: '불량수량', req: true, aliases: ['불량수량', '불량', '불량수', 'ng수량', 'ng', '불량합계', '총불량', '불량계'] },
+    { id: 'defectType', label: '불량유형(글자 한 칸)', req: false, aliases: ['불량유형', '불량구분', '불량내용', '불량현상', '불량명'] },
+    { id: 'note', label: '비고', req: false, aliases: ['비고', '특이사항', '메모'] }
+  ];
+  var FIELD_BY_ID = {};
+  FIELDS.forEach(function (f) { FIELD_BY_ID[f.id] = f; });
+
+  /* 불량 유형별 수량 열 — 「Crack」「주름」 같은 머리의 열이 있으면 유형별로 읽습니다 */
+  var DEFECT_TYPES = [
+    { id: 'Crack', aliases: ['crack', '크랙', '균열', '터짐', 'crack수량', '크랙수량'] },
+    { id: '주름', aliases: ['주름', 'wrinkle', '주름수량'] },
+    { id: '찢어짐', aliases: ['찢어짐', '찢김', '파단', 'tear', '찢어짐수량'] },
+    { id: '스크래치', aliases: ['스크래치', '긁힘', '찍힘', 'scratch'] },
+    { id: '치수', aliases: ['치수', '치수불량'] },
+    { id: '기타', aliases: ['기타', '기타불량'] }
+  ];
+
+  var UNIT_RE = /(bar|mpa|kgfcm2|kgf㎠|kg㎠|kgcm2|㎏㎠|㎏fcm2|ton|톤|kn|ea|pcs|개)$/;
+  function norm(s) {
+    var n = String(s == null ? '' : s).replace(/[\s()（）\[\]·.:_\/\-~]/g, '').toLowerCase();
+    var m = n.replace(UNIT_RE, '');
+    return m || n;
+  }
+  function str(v) { return v == null ? '' : String(v).trim(); }
+
+  /* ── 2. 숫자·날짜 ─────────────────────────────────────────── */
+  /* 빈칸·공백·「-」는 null, 숫자로 못 읽으면 NaN(경고용). 「120 bar」「1,200개」처럼 단위가 붙어도 읽습니다. */
+  function toNum(v) {
+    if (v == null) return null;
+    if (typeof v === 'number') return isFinite(v) ? v : NaN;
+    if (typeof v === 'boolean') return NaN;
+    var s = String(v).trim();
+    if (!s || s === '-') return null;
+    if (s.charAt(0) === '=') return null; // 계산값이 저장되지 않은 수식
+    s = s.replace(/,/g, '').replace(/\s*(bar|mpa|kgf\/cm2|kgf\/㎠|㎏\/㎠|kg\/cm2|ton|톤|개|ea|pcs)$/i, '');
+    if (!/^-?\d+(\.\d+)?$/.test(s)) return NaN;
+    return Number(s);
+  }
+  function round(n, d) { var p = Math.pow(10, d == null ? 2 : d); return Math.round(n * p) / p; }
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  function isoFromUTC(ms) { var d = new Date(ms); return d.getUTCFullYear() + '-' + pad(d.getUTCMonth() + 1) + '-' + pad(d.getUTCDate()); }
+  function isoOk(y, m, d) {
+    if (!(y >= 1990 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31)) return '';
+    var t = Date.UTC(y, m - 1, d); var x = new Date(t);
+    return x.getUTCMonth() === m - 1 ? isoFromUTC(t) : '';
+  }
+  /* 엑셀 날짜(일련번호 · Date · 글자) → 'YYYY-MM-DD'. 못 읽으면 ''.
+     Date 는 시간대 때문에 전날 23:59 로 들어오는 일이 있어 12시간을 더해 날짜만 씁니다. */
+  function toISO(v, defaultYear) {
+    if (v == null || v === '') return '';
+    if (v instanceof Date || Object.prototype.toString.call(v) === '[object Date]') {
+      if (isNaN(v.getTime())) return '';
+      var d = new Date(v.getTime() + 12 * 3600 * 1000);
+      return isoOk(d.getFullYear(), d.getMonth() + 1, d.getDate());
+    }
+    if (typeof v === 'number') {
+      if (v < 20000 || v > 80000) return '';
+      return isoFromUTC(Date.UTC(1899, 11, 30) + Math.floor(v) * 86400000);
+    }
+    var s = String(v).trim();
+    var m = /^(\d{4})[-./년\s]+(\d{1,2})[-./월\s]+(\d{1,2})/.exec(s);
+    if (m) return isoOk(+m[1], +m[2], +m[3]);
+    m = /^(\d{2})[-./](\d{1,2})[-./](\d{1,2})$/.exec(s);
+    if (m) return isoOk(2000 + +m[1], +m[2], +m[3]);
+    m = /^(\d{1,2})[-./월\s]+(\d{1,2})일?(\s*\(.\))?$/.exec(s);
+    if (m && defaultYear) return isoOk(defaultYear, +m[1], +m[2]);
+    if (/^\d{5}(\.\d+)?$/.test(s)) return toISO(Number(s));
+    return '';
+  }
+  function isoToUTC(iso) { var p = iso.split('-'); return Date.UTC(+p[0], +p[1] - 1, +p[2]); }
+  function addDays(iso, n) { return isoFromUTC(isoToUTC(iso) + n * 86400000); }
+  function daysBetween(a, b) { return Math.round((isoToUTC(b) - isoToUTC(a)) / 86400000); }
+
+  /* 계절 — 봄 3~5월 · 여름 6~8월 · 가을 9~11월 · 겨울 12~2월 */
+  var SEASONS = ['봄', '여름', '가을', '겨울'];
+  function seasonOf(iso) {
+    var m = +String(iso).slice(5, 7);
+    return m >= 3 && m <= 5 ? '봄' : m >= 6 && m <= 8 ? '여름' : m >= 9 && m <= 11 ? '가을' : '겨울';
+  }
+  function monthOf(iso) { return String(iso).slice(0, 7); }
+  function monthLabel(ym) { return ym ? ym.slice(0, 4) + '년 ' + (+ym.slice(5, 7)) + '월' : ''; }
+  function colName(i) {
+    var s = ''; i = Number(i);
+    do { s = String.fromCharCode(65 + (i % 26)) + s; i = Math.floor(i / 26) - 1; } while (i >= 0);
+    return s;
+  }
+
+  /* ── 3. 머리행 찾기 ────────────────────────────────────────── */
+  function matchType(text) {
+    var n = norm(text);
+    if (!n) return null;
+    for (var i = 0; i < DEFECT_TYPES.length; i++) if (DEFECT_TYPES[i].aliases.indexOf(n) >= 0) return DEFECT_TYPES[i].id;
+    if (/crack|크랙/.test(n)) return 'Crack';
+    return null;
+  }
+  function matchField(text) {
+    var n = norm(text);
+    if (!n) return null;
+    for (var i = 0; i < FIELDS.length; i++) if (FIELDS[i].aliases.indexOf(n) >= 0) return FIELDS[i].id;
+    // 비슷한 머리(예: 「Hydro press 압력」「쿠션 설정압」「소재 MAKER」)
+    if (/쿠션|cushion/.test(n)) return 'cushion';
+    if (/(main|메인|hydro|주압)/.test(n) && /(압|press|pressure)/.test(n)) return 'main';
+    if (/메이커|maker/.test(n)) return 'maker';
+    if (/로트|lot/.test(n)) return 'lot';
+    return null;
+  }
+
+  /* aoa: 시트를 행 배열로 읽은 것(SheetJS sheet_to_json header:1).
+     반환: { headerRow, groupRow, map:{field:col}, typeCols:[{type,col}], headers:[글자], missing:[field], warnings:[] }
+     머리가 두 줄(윗줄 「압력」, 아랫줄 「Main」「쿠션」)이어도 윗줄 글자를 붙여 다시 맞춰 봅니다. */
+  function detectColumns(aoa, overrides) {
+    aoa = aoa || [];
+    var limit = Math.min(aoa.length, 30);
+    function groupsAbove(r, width) {
+      var g = [], cur = '', any = false, row = r > 0 ? (aoa[r - 1] || []) : [];
+      for (var c = 0; c < width; c++) { if (str(row[c])) { cur = str(row[c]); any = true; } g.push(cur); }
+      return any ? g : [];
+    }
+    function readRow(r) {
+      var row = aoa[r] || [], width = row.length;
+      for (var k = r; k < Math.min(aoa.length, r + 3); k++) width = Math.max(width, (aoa[k] || []).length);
+      var groups = groupsAbove(r, width);
+      var map = {}, typeCols = [], headers = [], dup = [];
+      for (var c = 0; c < width; c++) {
+        var t = str(row[c]);
+        var fid = matchField(t), ty = fid ? null : matchType(t);
+        var label = t;
+        if (t && !fid && !ty && groups[c] && groups[c] !== t) {
+          fid = matchField(groups[c] + t); ty = fid ? null : matchType(groups[c] + t);
+          if (fid || ty) label = groups[c] + ' ' + t;
+        }
+        headers.push(label);
+        if (fid) { if (map[fid] == null) map[fid] = c; else dup.push({ label: label, fid: fid }); }
+        else if (ty && !typeCols.some(function (x) { return x.type === ty; })) typeCols.push({ type: ty, col: c });
+      }
+      return { map: map, typeCols: typeCols, headers: headers, dup: dup, groups: groups };
+    }
+    var best = -1, bestScore = 0, bestRead = null;
+    for (var r = 0; r < limit; r++) {
+      var rd = readRow(r);
+      var m = rd.map;
+      var score = Object.keys(m).length + (rd.typeCols.length ? 1 : 0);
+      if (m.date != null && m.qty != null && (m.defect != null || m.die != null) && score > bestScore) { best = r; bestScore = score; bestRead = rd; }
+    }
+    var out = { headerRow: best, groupRow: -1, map: {}, typeCols: [], headers: [], missing: [], warnings: [] };
+    if (best < 0 || bestScore < 3) {
+      out.headerRow = -1;
+      out.warnings.push('머리행(작업일자·금형·작업수량·불량수량 …)을 찾지 못했습니다. 작업일보 시트인지 확인해 주세요.');
+      FIELDS.forEach(function (f) { if (f.req) out.missing.push(f.id); });
+      return out;
+    }
+    out.map = bestRead.map; out.typeCols = bestRead.typeCols; out.headers = bestRead.headers;
+    if (bestRead.groups.length) out.groupRow = best - 1;
+    bestRead.dup.forEach(function (d) { out.warnings.push('「' + d.label + '」 열이 ' + FIELD_BY_ID[d.fid].label + '(으)로 한 번 더 보입니다. 앞의 것(' + colName(out.map[d.fid]) + ')을 씁니다.'); });
+    // 사용자가 고른 연결이 있으면 덮어씁니다 (값 -1 = 이 파일에는 없음)
+    if (overrides) Object.keys(overrides).forEach(function (fid) {
+      if (!FIELD_BY_ID[fid]) return;
+      var v = overrides[fid];
+      if (v === -1 || v === '' || v == null) delete out.map[fid]; else out.map[fid] = Number(v);
+    });
+    FIELDS.forEach(function (f) { if (f.req && out.map[f.id] == null) out.missing.push(f.id); });
+    if (out.missing.length) out.warnings.push('꼭 필요한 열이 없습니다: ' + out.missing.map(function (id) { return FIELD_BY_ID[id].label; }).join(', ') + ' — 열 연결에서 골라 주세요.');
+    var soft = ['main', 'cushion', 'maker', 'worker'].filter(function (id) { return out.map[id] == null; });
+    if (soft.length) out.warnings.push('이 열이 없어 해당 분석이 비어 보입니다: ' + soft.map(function (id) { return FIELD_BY_ID[id].label; }).join(', ') + '. 있는데 못 찾았다면 열 연결에서 골라 주세요.');
+    return out;
+  }
+
+  /* ── 4. 행 → 작업 기록 ─────────────────────────────────────── */
+  function isSummaryRow(row) {
+    for (var c = 0; c < Math.min(row.length, 8); c++) {
+      if (/^(합계|소계|총계|계|누계|평균|total|sum|subtotal)$/i.test(str(row[c]).replace(/\s/g, ''))) return true;
+    }
+    return false;
+  }
+  function baseKey(r) { return [r.date, r.die, r.model, r.worker, r.maker, r.spec, r.lot, r.main, r.cushion].join('|'); }
+
+  /* opts: { fileName, defaultYear } → { records, warnings:[{row,msg}], skipped, summary, blankDefect } */
+  function parseRows(aoa, det, opts) {
+    opts = opts || {};
+    var out = { records: [], warnings: [], skipped: 0, summary: 0, blankDefect: 0 };
+    if (!det || det.headerRow < 0 || det.missing.length) return out;
+    var m = det.map;
+    var year = opts.defaultYear || guessYear(aoa, det) || new Date().getFullYear();
+    function cell(row, fid) { return m[fid] == null ? null : row[m[fid]]; }
+    function num(row, fid, r) {
+      var v = toNum(cell(row, fid));
+      if (v != null && isNaN(v)) { out.warnings.push({ row: r + 1, msg: FIELD_BY_ID[fid].label + ' 칸 「' + str(cell(row, fid)) + '」 을 숫자로 읽지 못해 비워 둡니다.' }); return null; }
+      return v;
+    }
+    var occ = {};
+    for (var r = det.headerRow + 1; r < aoa.length; r++) {
+      var row = aoa[r] || [];
+      var rawDate = cell(row, 'date');
+      var empty = ['date', 'die', 'qty', 'defect'].every(function (f) { var v = cell(row, f); return v == null || str(v) === ''; });
+      if (empty) continue; // 빈 줄
+      if (isSummaryRow(row)) { out.summary++; continue; } // 합계·소계 줄
+      var date = toISO(rawDate, year);
+      if (!date) { out.skipped++; out.warnings.push({ row: r + 1, msg: '작업일자 「' + str(rawDate) + '」 를 날짜로 읽지 못해 건너뜁니다.' }); continue; }
+      var qty = num(row, 'qty', r);
+      if (qty == null || qty <= 0) { out.skipped++; out.warnings.push({ row: r + 1, msg: '작업수량이 비어 있거나 0 이하라 건너뜁니다.' }); continue; }
+      var dRaw = cell(row, 'defect');
+      var defect = num(row, 'defect', r);
+      if (defect == null) { if (dRaw == null || str(dRaw) === '' || str(dRaw) === '-') { defect = 0; out.blankDefect++; } else { out.skipped++; continue; } }
+      if (defect < 0) { out.skipped++; out.warnings.push({ row: r + 1, msg: '불량수량이 음수(' + defect + ')라 건너뜁니다.' }); continue; }
+      if (defect > qty) { out.skipped++; out.warnings.push({ row: r + 1, msg: '불량수량(' + defect + ')이 작업수량(' + qty + ')보다 커서 건너뜁니다. 칸이 바뀌지 않았는지 확인해 주세요.' }); continue; }
+      var die = str(cell(row, 'die'));
+      if (!die) { die = '(금형 없음)'; out.warnings.push({ row: r + 1, msg: '금형 칸이 비어 「(금형 없음)」으로 묶습니다.' }); }
+      var types = {}, tsum = 0;
+      det.typeCols.forEach(function (tc) {
+        var v = toNum(row[tc.col]);
+        if (v != null && isNaN(v)) { out.warnings.push({ row: r + 1, msg: tc.type + ' 칸 「' + str(row[tc.col]) + '」 을 숫자로 읽지 못했습니다.' }); return; }
+        if (v > 0) { types[tc.type] = v; tsum += v; }
+      });
+      var dtype = str(cell(row, 'defectType'));
+      if (!det.typeCols.length && dtype && defect > 0) { types[dtype] = defect; tsum = defect; }
+      if (tsum > defect) out.warnings.push({ row: r + 1, msg: '불량 유형별 합계(' + tsum + ')가 불량수량(' + defect + ')보다 큽니다.' });
+      var main = num(row, 'main', r), cushion = num(row, 'cushion', r);
+      if (main != null && main <= 0) { out.warnings.push({ row: r + 1, msg: 'Main 압력 ' + main + ' 은 0 이하라 비워 둡니다.' }); main = null; }
+      if (cushion != null && cushion < 0) { out.warnings.push({ row: r + 1, msg: '쿠션 압력 ' + cushion + ' 은 음수라 비워 둡니다.' }); cushion = null; }
+      var rec = {
+        date: date,
+        worker: str(cell(row, 'worker')),
+        main: main,
+        cushion: cushion,
+        die: die,
+        model: str(cell(row, 'model')),
+        maker: str(cell(row, 'maker')),
+        spec: str(cell(row, 'spec')),
+        lot: str(cell(row, 'lot')),
+        qty: qty,
+        defect: defect,
+        types: types,
+        note: str(cell(row, 'note')),
+        file: opts.fileName || ''
+      };
+      // 같은 파일 안에서 모든 칸이 같은 행은 「몇 번째」를 붙여 따로 셉니다(같은 날 같은 조건으로 두 번 작업한 경우).
+      // 같은 파일을 다시 넣으면 같은 열쇠가 나오므로 두 번 세지 않습니다.
+      var bk = baseKey(rec);
+      occ[bk] = (occ[bk] || 0) + 1;
+      rec.key = bk + '#' + occ[bk];
+      out.records.push(rec);
+    }
+    return out;
+  }
+  function guessYear(aoa, det) {
+    var m = det.map;
+    for (var r = det.headerRow + 1; r < Math.min(aoa.length, det.headerRow + 80); r++) {
+      var d = toISO(m.date != null ? (aoa[r] || [])[m.date] : null);
+      if (d) return +d.slice(0, 4);
+    }
+    return 0;
+  }
+
+  /* 시트 하나를 한 번에 — 앱과 테스트가 같은 길을 씁니다 */
+  function parseSheet(aoa, opts) {
+    opts = opts || {};
+    var det = detectColumns(aoa, opts.overrides);
+    var res = parseRows(aoa, det, opts);
+    if (res.blankDefect) det.warnings.push('불량수량이 빈 행 ' + res.blankDefect + '개는 불량 0 으로 셉니다.');
+    return { det: det, records: res.records, warnings: res.warnings, skipped: res.skipped, summary: res.summary };
+  }
+  /* 여러 시트 중 작업일보 시트 고르기 — 머리행 점수가 가장 높은 시트 */
+  function pickSheet(sheets) {
+    var best = null, bestN = -1;
+    (sheets || []).forEach(function (s) {
+      var det = detectColumns(s.aoa);
+      var n = det.headerRow < 0 ? -1 : Object.keys(det.map).length + det.typeCols.length;
+      if (n > bestN) { bestN = n; best = s; }
+    });
+    return bestN < 0 ? null : best;
+  }
+  function headerSignature(det) { return det && det.headers ? det.headers.map(norm).join('|') : ''; }
+
+  /* ── 5. 누적 · 중복 제거 ─────────────────────────────────────── */
+  function cmp(a, b) { a = a == null ? '' : String(a); b = b == null ? '' : String(b); return a < b ? -1 : a > b ? 1 : 0; }
+  function sortRecords(list) {
+    return list.slice().sort(function (a, b) { return cmp(a.date, b.date) || cmp(a.die, b.die) || cmp(a.model, b.model) || cmp(a.key, b.key); });
+  }
+  function mergeRecords(existing, incoming) {
+    var byKey = {}, stat = { added: 0, updated: 0 };
+    (existing || []).forEach(function (r) { byKey[r.key || baseKey(r) + '#1'] = r; });
+    (incoming || []).forEach(function (r) {
+      var k = r.key || baseKey(r) + '#1';
+      if (byKey[k]) stat.updated++; else stat.added++;
+      byKey[k] = r;
+    });
+    return { records: sortRecords(Object.keys(byKey).map(function (k) { return byKey[k]; })), stat: stat };
+  }
+  function monthsOf(records) {
+    var s = {}; (records || []).forEach(function (r) { s[monthOf(r.date)] = 1; });
+    return Object.keys(s).sort();
+  }
+  /* 첫 달 ~ 마지막 달 사이에 작업 기록이 없는 달 */
+  function monthCoverage(records) {
+    var ms = monthsOf(records), out = { first: ms[0] || '', last: ms[ms.length - 1] || '', months: ms, missing: [] };
+    if (!ms.length) return out;
+    var have = {}; ms.forEach(function (m) { have[m] = 1; });
+    var y = +out.first.slice(0, 4), mo = +out.first.slice(5, 7);
+    while (true) {
+      var k = y + '-' + pad(mo);
+      if (k > out.last) break;
+      if (!have[k]) out.missing.push(k);
+      mo++; if (mo > 12) { mo = 1; y++; }
+    }
+    return out;
+  }
+  function dateRange(records) {
+    var a = '', b = '';
+    (records || []).forEach(function (r) { if (!a || r.date < a) a = r.date; if (!b || r.date > b) b = r.date; });
+    return { from: a, to: b };
+  }
+
+  /* ── 6. 설정 ──────────────────────────────────────────────── */
+  var DEFAULT_SETTINGS = {
+    target: 0.02,       // 목표 불량률 2% (제출 글)
+    current: 0.05,      // 현재 불량률 약 5% (제출 글 — 비교용 표시)
+    mainMin: null, mainMax: null,       // Hydro press Main 압력 정상 범위 (기획서 10장 ⑤ 확인 전이라 비워 둠)
+    cushionMin: null, cushionMax: null, // 쿠션 압력 정상 범위
+    minQty: 3000,       // 이보다 작업량이 적은 묶음은 「표본 적음」
+    minRows: 5,         // 이보다 행이 적은 묶음은 「표본 적음」
+    minLift: 1.3,       // 「불량이 몰린 조건」: 전체 불량률의 몇 배 이상
+    pairGain: 1.2,      // 두 조건 조합은 각 조건 하나일 때보다 이만큼 더 높아야 따로 보여 줌
+    windowDays: 30      // 금형 보수 전후 비교 기간(일)
+  };
+  function numOr(v, d, lo, hi) {
+    if (v === '' || v == null) return d;
+    var n = Number(v);
+    if (!isFinite(n) || n < lo || n > hi) return d;
+    return n;
+  }
+  function cleanSettings(p) {
+    p = p || {};
+    var s = {};
+    s.target = numOr(p.target, DEFAULT_SETTINGS.target, 0.0001, 0.5);
+    s.current = numOr(p.current, DEFAULT_SETTINGS.current, 0, 1);
+    ['mainMin', 'mainMax', 'cushionMin', 'cushionMax'].forEach(function (k) { s[k] = numOr(p[k], null, 0, 1e6); });
+    if (s.mainMin != null && s.mainMax != null && s.mainMin > s.mainMax) { var t = s.mainMin; s.mainMin = s.mainMax; s.mainMax = t; }
+    if (s.cushionMin != null && s.cushionMax != null && s.cushionMin > s.cushionMax) { var t2 = s.cushionMin; s.cushionMin = s.cushionMax; s.cushionMax = t2; }
+    s.minQty = Math.round(numOr(p.minQty, DEFAULT_SETTINGS.minQty, 0, 1e9));
+    s.minRows = Math.round(numOr(p.minRows, DEFAULT_SETTINGS.minRows, 1, 1e6));
+    s.minLift = numOr(p.minLift, DEFAULT_SETTINGS.minLift, 1, 10);
+    s.pairGain = numOr(p.pairGain, DEFAULT_SETTINGS.pairGain, 1, 5);
+    s.windowDays = Math.round(numOr(p.windowDays, DEFAULT_SETTINGS.windowDays, 3, 365));
+    return s;
+  }
+
+  /* ── 7. 금형 보수·교체 이력 ─────────────────────────────────── */
+  function cleanMaint(list) {
+    var out = [], seen = {};
+    (list || []).forEach(function (m) {
+      if (!m) return;
+      var die = str(m.die), date = toISO(m.date);
+      if (!die || !date) return;
+      var kind = /교체/.test(str(m.kind)) ? '교체' : '보수';
+      var k = die + '|' + date + '|' + kind;
+      if (seen[k]) return; seen[k] = 1;
+      out.push({ die: die, date: date, kind: kind, note: str(m.note) });
+    });
+    return out.sort(function (a, b) { return cmp(a.die, b.die) || cmp(a.date, b.date); });
+  }
+  /* 엑셀에서 복사한 글(탭·쉼표로 나뉜 줄: 금형 · 날짜 · 구분 · 내용) → 이력. 머리 줄은 건너뜁니다 */
+  function parseMaintText(text) {
+    var items = [], bad = [];
+    String(text || '').split(/\r?\n/).forEach(function (line, i) {
+      if (!line.trim()) return;
+      var p = line.indexOf('\t') >= 0 ? line.split('\t') : line.split(',');
+      p = p.map(str);
+      if (i === 0 && !toISO(p[1]) && /금형|die/i.test(p[0])) return;
+      var date = toISO(p[1]);
+      if (!p[0] || !date) { bad.push(i + 1); return; }
+      items.push({ die: p[0], date: date, kind: p[2] || '보수', note: p.slice(3).join(' ') });
+    });
+    return { items: cleanMaint(items), bad: bad };
+  }
+  /* 행마다 「마지막 보수·교체 뒤 그 금형으로 앞서 작업한 수량」을 셉니다(그 행 작업량은 넣지 않음).
+     보수일에 한 작업은 보수 뒤 작업으로 봅니다. 그 금형의 보수 이력보다 앞선 행은 시작점을 몰라 known=false. */
+  function computeWear(records, maint) {
+    var byDie = {}, ev = {}, out = {};
+    sortRecords(records || []).forEach(function (r) { (byDie[r.die] || (byDie[r.die] = [])).push(r); });
+    cleanMaint(maint).forEach(function (m) { (ev[m.die] || (ev[m.die] = [])).push(m); });
+    Object.keys(byDie).forEach(function (die) {
+      var es = ev[die] || [], i = 0, cum = 0, known = false, last = null;
+      byDie[die].forEach(function (r) {
+        while (i < es.length && es[i].date <= r.date) { cum = 0; known = true; last = es[i]; i++; }
+        out[r.key] = { cum: cum, known: known, since: last ? last.date : '', kind: last ? last.kind : '' };
+        cum += r.qty;
+      });
+    });
+    return out;
+  }
+
+  /* ── 8. 합계와 비율 ────────────────────────────────────────── */
+  /* 불량률은 늘 「불량 합계 ÷ 작업수량 합계」(작업량 가중). 행마다 낸 불량률의 평균이 아닙니다. */
+  function countOf(r, metric) { return !metric || metric === 'all' ? r.defect : (r.types && r.types[metric]) || 0; }
+  function emptyAgg() { return { rows: 0, qty: 0, cnt: 0, defect: 0, types: {}, days: 0 }; }
+  function aggregate(list, metric) {
+    var a = emptyAgg(), days = {};
+    (list || []).forEach(function (r) {
+      a.rows++; a.qty += r.qty; a.defect += r.defect; a.cnt += countOf(r, metric); days[r.date] = 1;
+      Object.keys(r.types || {}).forEach(function (t) { a.types[t] = (a.types[t] || 0) + r.types[t]; });
+    });
+    a.days = Object.keys(days).length;
+    a.rate = a.qty > 0 ? a.cnt / a.qty : null;
+    a.defectRate = a.qty > 0 ? a.defect / a.qty : null;
+    var typed = 0; Object.keys(a.types).forEach(function (t) { typed += a.types[t]; });
+    a.untyped = Math.max(0, a.defect - typed);
+    return a;
+  }
+  function typeList(records) {
+    var s = {}; (records || []).forEach(function (r) { Object.keys(r.types || {}).forEach(function (t) { s[t] = 1; }); });
+    var order = DEFECT_TYPES.map(function (d) { return d.id; });
+    return Object.keys(s).sort(function (a, b) {
+      var ia = order.indexOf(a), ib = order.indexOf(b);
+      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || cmp(a, b);
+    });
+  }
+  function metricLabel(metric) { return !metric || metric === 'all' ? '전체 불량' : metric + ' 불량'; }
+  /* 윌슨 신뢰구간(95%) — 작업량이 적은 묶음의 불량률이 우연히 높게 나온 것을 거르는 데 씁니다 */
+  function wilson(k, n, z) {
+    if (!(n > 0)) return { lo: null, hi: null };
+    z = z || 1.96;
+    var p = k / n, d = 1 + z * z / n, c = p + z * z / (2 * n), w = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n));
+    return { lo: Math.max(0, (c - w) / d), hi: Math.min(1, (c + w) / d) };
+  }
+
+  /* ── 9. 기간·파생값을 붙인 분석 묶음 ────────────────────────── */
+  function niceStep(x) {
+    if (!(x > 0)) return 1;
+    var p = Math.pow(10, Math.floor(Math.log10(x))), n = x / p;
+    return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p;
+  }
+  /* 숫자 값을 같은 폭 구간으로 나눕니다(목표 구간 수 target, 기본 5). 값이 하나뿐이면 구간 하나 */
+  function makeBins(values, target) {
+    var v = (values || []).filter(function (x) { return x != null && isFinite(x); });
+    if (!v.length) return null;
+    var min = Math.min.apply(null, v), max = Math.max.apply(null, v);
+    var step = niceStep((max - min) / (target || 5) || Math.abs(max) / 10 || 1);
+    var start = Math.floor(min / step) * step;
+    return { start: round(start, 6), step: step, min: min, max: max };
+  }
+  function binOf(bins, v) {
+    if (!bins || v == null || !isFinite(v)) return null;
+    var i = Math.floor((v - bins.start) / bins.step + 1e-9);
+    return round(bins.start + i * bins.step, 6);
+  }
+  function fmtNum(n) { return n == null ? '-' : Number(round(n, 2)).toLocaleString('ko-KR'); }
+  function binLabel(bins, lo, unit) { return fmtNum(lo) + ' ~ ' + fmtNum(round(lo + bins.step, 6)) + (unit ? ' ' + unit : ''); }
+
+  /* 분석에 쓰는 묶음. opts: { from, to, settings, maint } */
+  function buildContext(records, opts) {
+    opts = opts || {};
+    var S = cleanSettings(opts.settings);
+    var maint = cleanMaint(opts.maint);
+    var all = records || [];
+    var wear = computeWear(all, maint);   // 누적 작업량은 기간 밖 작업까지 세야 맞습니다
+    var list = all.filter(function (r) { return (!opts.from || r.date >= opts.from) && (!opts.to || r.date <= opts.to); });
+    var recs = list.map(function (r) {
+      var w = wear[r.key] || { cum: 0, known: false, since: '' };
+      var o = {}; Object.keys(r).forEach(function (k) { o[k] = r[k]; });
+      o.season = seasonOf(r.date); o.month = monthOf(r.date);
+      o.wear = w.known ? w.cum : null; o.wearSince = w.since;
+      return o;
+    });
+    var bins = {
+      main: makeBins(recs.map(function (r) { return r.main; }), 10),
+      cushion: makeBins(recs.map(function (r) { return r.cushion; }), 10),
+      wear: makeBins(recs.map(function (r) { return r.wear; }))
+    };
+    var rng = dateRange(recs);
+    return { recs: recs, all: all, S: S, maint: maint, bins: bins, from: opts.from || rng.from, to: opts.to || rng.to, types: typeList(recs), wearMap: wear };
+  }
+
+  /* ── 10. 보는 기준(차원) — 4M + 계절 ─────────────────────────
+     4M 묶음은 보기 위한 분류입니다(회사 기준이 있으면 바꿀 수 있음).
+     Man = 작업자 · Machine = 금형·금형 누적 작업량·Main 압력·쿠션 압력 · Material = 소재 메이커·규격·로트 · Method = 작업모델 */
+  var M4 = [
+    { id: 'Man', label: 'Man (사람)', dims: ['worker'] },
+    { id: 'Machine', label: 'Machine (설비·금형)', dims: ['die', 'wear', 'main', 'mainRange', 'cushion', 'cushionRange'] },
+    { id: 'Material', label: 'Material (소재)', dims: ['maker', 'spec', 'lot'] },
+    { id: 'Method', label: 'Method (작업 방법·모델)', dims: ['model'] },
+    { id: 'Env', label: '계절 (시기)', dims: ['season', 'month'] }
+  ];
+  var M4_SHORT = { Man: '사람', Machine: '설비·금형', Material: '소재', Method: '방법', Env: '계절' };
+  function m4Text(ids) { return (ids || []).map(function (i) { return M4_SHORT[i] || i; }).join('·'); }
+  var DIMS = {
+    season: { label: '계절', cat: false },
+    month: { label: '월', cat: false },
+    worker: { label: '작업자', cat: true, mask: 'worker' },
+    die: { label: '금형', cat: true, mask: 'die' },
+    wear: { label: '금형 누적 작업량(보수 후)', num: 'wear', unit: '개' },
+    main: { label: 'Main 압력 구간', num: 'main' },
+    mainRange: { label: 'Main 압력 정상 범위', range: 'main' },
+    cushion: { label: '쿠션 압력 구간', num: 'cushion' },
+    cushionRange: { label: '쿠션 압력 정상 범위', range: 'cushion' },
+    model: { label: '작업모델', cat: true, mask: 'model' },
+    maker: { label: '소재 메이커', cat: true, mask: 'maker' },
+    spec: { label: '소재규격', cat: true },
+    lot: { label: '소재 로트', cat: true, mask: 'lot' }
+  };
+  /* 행의 그 기준 값 → { key, label, order } 또는 null(값 없음 — 그 기준에서 빠짐) */
+  function dimValue(ctx, dim, r) {
+    var D = DIMS[dim];
+    if (dim === 'season') return { key: r.season, label: r.season, order: SEASONS.indexOf(r.season) };
+    if (dim === 'month') return { key: r.month, label: monthLabel(r.month), order: r.month };
+    if (D.cat) { var v = r[dim]; return v ? { key: v, label: v, order: v } : null; }
+    if (D.num) {
+      var x = r[D.num], b = ctx.bins[D.num];
+      if (x == null || !b) return null;
+      var lo = binOf(b, x);
+      return { key: String(lo), label: binLabel(b, lo, D.unit), order: lo, lo: lo, hi: round(lo + b.step, 6) };
+    }
+    if (D.range) {
+      var val = r[D.range], mn = ctx.S[D.range + 'Min'], mx = ctx.S[D.range + 'Max'];
+      if (val == null || (mn == null && mx == null)) return null;
+      if (mn != null && val < mn) return { key: 'below', label: '정상 범위 아래 (' + fmtNum(mn) + ' 미만)', order: 0 };
+      if (mx != null && val > mx) return { key: 'above', label: '정상 범위 위 (' + fmtNum(mx) + ' 초과)', order: 2 };
+      return { key: 'in', label: '정상 범위 안', order: 1 };
+    }
+    return null;
+  }
+  function dimAvailable(ctx, dim) {
+    if (DIMS[dim].range && ctx.S[DIMS[dim].range + 'Min'] == null && ctx.S[DIMS[dim].range + 'Max'] == null) return false;
+    for (var i = 0; i < ctx.recs.length; i++) if (dimValue(ctx, dim, ctx.recs[i])) return true;
+    return false;
+  }
+  function decorate(a, overall, S) {
+    a.lift = overall.rate > 0 && a.rate != null ? a.rate / overall.rate : null;
+    a.expected = overall.rate != null ? a.qty * overall.rate : null;
+    a.excess = a.expected != null ? a.cnt - a.expected : null;
+    a.share = overall.cnt > 0 ? a.cnt / overall.cnt : null;
+    var w = wilson(a.cnt, a.qty); a.lo = w.lo; a.hi = w.hi;
+    a.small = a.qty < S.minQty || a.rows < S.minRows;
+    return a;
+  }
+  /* 한 기준으로 묶은 표. sort: 'order'(기준 순) · 'rate' · 'excess' */
+  function groupBy(ctx, dim, metric, sort) {
+    var m = {}, info = {}, missing = [];
+    ctx.recs.forEach(function (r) {
+      var v = dimValue(ctx, dim, r);
+      if (!v) { missing.push(r); return; }
+      (m[v.key] || (m[v.key] = [])).push(r); info[v.key] = v;
+    });
+    var overall = aggregate(ctx.recs, metric);
+    var rows = Object.keys(m).map(function (k) {
+      var a = decorate(aggregate(m[k], metric), overall, ctx.S);
+      a.key = k; a.label = info[k].label; a.order = info[k].order; a.lo_ = info[k].lo; a.hi_ = info[k].hi;
+      return a;
+    });
+    rows.sort(function (a, b) {
+      if (sort === 'rate') return (b.rate - a.rate) || cmp(a.label, b.label);
+      if (sort === 'excess') return (b.excess - a.excess) || cmp(a.label, b.label);
+      return typeof a.order === 'number' && typeof b.order === 'number' ? a.order - b.order : cmp(a.order, b.order);
+    });
+    return { dim: dim, label: DIMS[dim].label, metric: metric || 'all', overall: overall, rows: rows, missing: aggregate(missing, metric) };
+  }
+  /* 두 기준 교차표 (예: 계절 × 소재 메이커) */
+  function crossTab(ctx, dimA, dimB, metric) {
+    var cells = {}, aInfo = {}, bInfo = {};
+    ctx.recs.forEach(function (r) {
+      var a = dimValue(ctx, dimA, r), b = dimValue(ctx, dimB, r);
+      if (!a || !b) return;
+      aInfo[a.key] = a; bInfo[b.key] = b;
+      (cells[a.key + '\u0001' + b.key] || (cells[a.key + '\u0001' + b.key] = [])).push(r);
+    });
+    var overall = aggregate(ctx.recs, metric);
+    function ord(info) { return Object.keys(info).sort(function (x, y) { var p = info[x].order, q = info[y].order; return typeof p === 'number' ? p - q : cmp(p, q); }); }
+    var A = ord(aInfo), B = ord(bInfo);
+    return {
+      dimA: dimA, dimB: dimB, overall: overall,
+      rows: A.map(function (ak) { return { key: ak, label: aInfo[ak].label }; }),
+      cols: B.map(function (bk) { return { key: bk, label: bInfo[bk].label }; }),
+      cell: function (ak, bk) { var l = cells[ak + '\u0001' + bk]; return l ? decorate(aggregate(l, metric), overall, ctx.S) : null; }
+    };
+  }
+
+  /* ── 11. 일별·월별 추이 ─────────────────────────────────────── */
+  function trend(ctx, unit, metric, month) {
+    var m = {};
+    ctx.recs.forEach(function (r) {
+      if (unit === 'day' && month && r.month !== month) return;
+      var k = unit === 'day' ? r.date : r.month;
+      (m[k] || (m[k] = [])).push(r);
+    });
+    return Object.keys(m).sort().map(function (k) {
+      var a = aggregate(m[k], metric);
+      a.key = k; a.label = unit === 'day' ? k.slice(5).replace('-', '/') : k.slice(2).replace('-', '.');
+      a.overTarget = a.rate != null && a.rate > ctx.S.target;
+      return a;
+    });
+  }
+
+  /* ── 12. 불량이 몰린 조건 ─────────────────────────────────────
+     한 기준(예: 쿠션 압력 65~70)과 두 기준 조합(예: 겨울 × 소재 메이커 B)마다 불량률을 내서,
+       ① 표본이 충분하고(작업량 minQty·행 minRows 이상)
+       ② 불량률이 전체의 minLift 배 이상이며
+       ③ 작업량을 생각해도(윌슨 95% 하한) 전체 불량률보다 높은 것만 고릅니다.
+     조합은 두 조건 각각보다 pairGain 배 이상 높고 하한도 둘보다 높을 때만 따로 보여 줍니다(한 조건으로 설명되는 조합은 빼기).
+     「기대보다 많은 불량」= 그 조건의 불량 − 작업량 × 전체 불량률. 이 수가 큰 순서로 늘어놓습니다.
+     통계적 원인 판정이 아니라 「먼저 볼 곳」을 고르는 거름망입니다. */
+  var HOT_SINGLE = ['season', 'worker', 'die', 'wear', 'main', 'mainRange', 'cushion', 'cushionRange', 'model', 'maker', 'spec', 'lot'];
+  var HOT_PAIR = ['season', 'worker', 'die', 'wear', 'main', 'cushion', 'model', 'maker', 'spec'];
+  function m4Of(dim) { for (var i = 0; i < M4.length; i++) if (M4[i].dims.indexOf(dim) >= 0) return M4[i].id; return ''; }
+  function findHotspots(ctx, metric, limit) {
+    var S = ctx.S, overall = aggregate(ctx.recs, metric), out = [];
+    if (!(overall.rate > 0)) return { overall: overall, list: [], total: 0 };
+    var dims = HOT_SINGLE.filter(function (d) { return dimAvailable(ctx, d); });
+    var singleRate = {};
+    function hot(a) { return !a.small && a.lift != null && a.lift >= S.minLift && a.lo != null && a.lo > overall.rate; }
+    dims.forEach(function (d) {
+      groupBy(ctx, d, metric).rows.forEach(function (a) {
+        singleRate[d + '=' + a.key] = a.rate;
+        if (hot(a)) out.push(hotItem([{ dim: d, key: a.key, label: a.label }], a));
+      });
+    });
+    var pd = HOT_PAIR.filter(function (d) { return dims.indexOf(d) >= 0; });
+    for (var i = 0; i < pd.length; i++) for (var j = i + 1; j < pd.length; j++) {
+      var ct = crossTab(ctx, pd[i], pd[j], metric);
+      ct.rows.forEach(function (ra) {
+        ct.cols.forEach(function (cb) {
+          var a = ct.cell(ra.key, cb.key);
+          if (!a || !hot(a)) return;
+          var p1 = singleRate[pd[i] + '=' + ra.key], p2 = singleRate[pd[j] + '=' + cb.key];
+          var parent = Math.max(p1 || 0, p2 || 0);
+          // 조합만의 효과여야 함: 두 조건 각각보다 pairGain 배 이상 높고, 95% 하한도 둘 중 높은 쪽보다 높아야
+          if (!(a.rate >= parent * S.pairGain && a.lo > parent)) return;
+          out.push(hotItem([{ dim: pd[i], key: ra.key, label: ra.label }, { dim: pd[j], key: cb.key, label: cb.label }], a));
+        });
+      });
+    }
+    out.sort(function (a, b) { return (b.agg.excess - a.agg.excess) || (b.agg.rate - a.agg.rate) || (a.parts.length - b.parts.length); });
+    // 금형·모델·규격이 1:1 이면 같은 행 묶음이 이름만 바꿔 여러 번 나옵니다 → 행 묶음이 같으면 처음 것만
+    var seen = {}, list = [];
+    out.forEach(function (h) {
+      var sig = h.agg.rows + '|' + h.agg.qty + '|' + h.agg.cnt + '|' + h.parts.length;
+      if (seen[sig]) { seen[sig].same.push(condText(h.parts)); return; }
+      h.same = []; seen[sig] = h; list.push(h);
+    });
+    var total = list.length;
+    list = list.slice(0, limit || 12);
+    list.forEach(function (h) { h.overlap = overlapOf(ctx, h); });
+    return { overall: overall, list: list, total: total };
+  }
+  function hotItem(parts, a) {
+    return { parts: parts, agg: a, m4: uniq(parts.map(function (p) { return m4Of(p.dim); })) };
+  }
+  /* 겹침 — 이 조건의 작업이 한 금형·메이커·작업자·계절에 몰려 있으면(작업량 70% 이상) 알려 줍니다.
+     예: 「Main 압력 240~250」 작업이 거의 다 한 금형이면, 압력 때문인지 금형 때문인지 이 표만으로는 가를 수 없습니다. */
+  function overlapOf(ctx, h) {
+    var rows = ctx.recs.filter(function (r) {
+      return h.parts.every(function (p) { var v = dimValue(ctx, p.dim, r); return v && v.key === p.key; });
+    });
+    var total = rows.reduce(function (s, r) { return s + r.qty; }, 0), out = [];
+    var allQty = ctx.recs.reduce(function (s, r) { return s + r.qty; }, 0);
+    ['die', 'maker', 'worker', 'season'].forEach(function (d) {
+      if (h.parts.some(function (p) { return p.dim === d; })) return;
+      var m = {};
+      rows.forEach(function (r) { var v = dimValue(ctx, d, r); if (v) m[v.label] = (m[v.label] || 0) + r.qty; });
+      Object.keys(m).forEach(function (k) {
+        var share = total ? m[k] / total : 0;
+        // 전체에서도 원래 그만큼 큰 값(예: 전체의 80%가 소재사A)이면 겹침이 아닙니다
+        var base = ctx.recs.filter(function (r) { var v = dimValue(ctx, d, r); return v && v.label === k; }).reduce(function (s, r) { return s + r.qty; }, 0) / (allQty || 1);
+        if (share >= 0.7 && share - base >= 0.3) out.push({ dim: d, label: k, share: share });
+      });
+    });
+    return out;
+  }
+  function overlapText(h, A) {
+    return (h.overlap || []).map(function (o) {
+      var D = DIMS[o.dim];
+      return '이 조건 작업의 ' + round(o.share * 100, 0) + '%가 ' + (D.mask && A ? A(D.mask, o.label) : D.label + ' ' + o.label);
+    }).join(', ');
+  }
+  function uniq(a) { var s = {}, o = []; a.forEach(function (x) { if (!s[x]) { s[x] = 1; o.push(x); } }); return o; }
+  /* 조건 이름 — A(dimMask, value) 로 값을 가릴 수 있습니다(AI 프롬프트) */
+  function condText(parts, A) {
+    return parts.map(function (p) {
+      var D = DIMS[p.dim];
+      if (D.mask && A) return A(D.mask, p.label); // 별칭(「금형3」「메이커2」)은 그 자체로 무엇인지 드러남
+      return D.label + ' ' + p.label;
+    }).join(' × ');
+  }
+  function pctText(v, d) { return v == null ? '-' : round(v * 100, d == null ? 1 : d) + '%'; }
+  function hotEvidence(h, overall) {
+    var a = h.agg;
+    return '작업 ' + fmtNum(a.qty) + '개 중 불량 ' + fmtNum(a.cnt) + '개(' + pctText(a.rate, 2) + ') — 전체 ' + pctText(overall.rate, 2) + '의 ' + round(a.lift, 2) +
+      '배, 전체 비율이면 ' + fmtNum(round(a.expected, 0)) + '개였을 것 → ' + fmtNum(round(a.excess, 0)) + '개 더 많음 (' + a.rows + '행, ' + a.days + '일)';
+  }
+
+  /* ── 13. 금형 보수 전후 · 금형 상태 ─────────────────────────── */
+  function maintEffects(ctx, metric) {
+    var W = ctx.S.windowDays, out = [];
+    ctx.maint.forEach(function (m) {
+      var rows = ctx.all.filter(function (r) { return r.die === m.die; });
+      if (!rows.length) return;
+      var from = addDays(m.date, -W), to = addDays(m.date, W);
+      var before = aggregate(rows.filter(function (r) { return r.date >= from && r.date < m.date; }), metric);
+      var after = aggregate(rows.filter(function (r) { return r.date >= m.date && r.date < to; }), metric);
+      if (!before.rows && !after.rows) return;
+      out.push({
+        die: m.die, date: m.date, kind: m.kind, note: m.note, before: before, after: after,
+        change: before.rate != null && after.rate != null ? after.rate - before.rate : null,
+        enough: before.qty >= ctx.S.minQty && after.qty >= ctx.S.minQty
+      });
+    });
+    return out.sort(function (a, b) { return cmp(a.date, b.date) || cmp(a.die, b.die); });
+  }
+  /* 금형마다 — 마지막 보수·교체 뒤 누적 작업량(데이터 끝 기준), 최근 30일 불량률,
+     그리고 과거 이 금형에서 보수 직후보다 불량률이 minLift 배 이상 높아진 누적 작업량 구간(참고). 예측이 아닙니다. */
+  function dieStatus(ctx, metric) {
+    var S = ctx.S, end = dateRange(ctx.all).to, out = [];
+    var byDie = {};
+    ctx.all.forEach(function (r) { (byDie[r.die] || (byDie[r.die] = [])).push(r); });
+    Object.keys(byDie).sort(cmp).forEach(function (die) {
+      var rows = byDie[die];
+      var wearBins = makeBins(rows.map(function (r) { var w = ctx.wearMap[r.key]; return w && w.known ? w.cum : null; }), 6);
+      var ev = ctx.maint.filter(function (m) { return m.die === die; });
+      var last = ev.length ? ev[ev.length - 1] : null;
+      var cumNow = last ? rows.filter(function (r) { return r.date >= last.date; }).reduce(function (s, r) { return s + r.qty; }, 0) : null;
+      var recent = aggregate(rows.filter(function (r) { return r.date > addDays(end, -30); }), metric);
+      var threshold = null, curve = [], fresh = null;
+      if (wearBins && ev.length) {
+        var m = {};
+        rows.forEach(function (r) { var w = ctx.wearMap[r.key]; if (w && w.known) { var lo = binOf(wearBins, w.cum); (m[lo] || (m[lo] = [])).push(r); } });
+        curve = Object.keys(m).map(Number).sort(function (a, b) { return a - b; }).map(function (lo) {
+          var a = aggregate(m[lo], metric); a.lo = lo; a.hi = round(lo + wearBins.step, 6); a.label = binLabel(wearBins, lo, '개');
+          a.small = a.qty < S.minQty || a.rows < S.minRows; return a;
+        });
+        // 보수 직후(첫 구간) 불량률보다 minLift 배 이상 높아지고, 그 뒤 구간도 계속 그만큼 높은 첫 구간
+        fresh = curve.filter(function (c) { return !c.small; })[0] || null;
+        var bar = fresh && fresh.rate > 0 ? fresh.rate * S.minLift : null;
+        for (var i = 0; bar != null && i < curve.length; i++) {
+          var rest = curve.slice(i).filter(function (c) { return !c.small; });
+          if (!curve[i].small && curve[i] !== fresh && curve[i].rate >= bar && rest.every(function (c) { return c.rate >= bar; })) { threshold = curve[i].lo; break; }
+        }
+      }
+      out.push({ die: die, lastMaint: last, events: ev.length, cumNow: cumNow, recent: recent, threshold: threshold, fresh: fresh ? fresh.rate : null, curve: curve, total: aggregate(rows, metric) });
+    });
+    return out;
+  }
+
+  /* ── 14. 한 번에 — 화면 ③·AI·보고서가 같은 결과를 씁니다 ──── */
+  function analyze(ctx, metric) {
+    metric = metric || 'all';
+    var S = ctx.S, overall = aggregate(ctx.recs, metric), all = aggregate(ctx.recs, 'all');
+    var gap = overall.qty > 0 ? overall.cnt - overall.qty * S.target : null;
+    var dims = {};
+    ['die', 'maker', 'spec', 'model', 'worker', 'lot', 'season', 'main', 'mainRange', 'cushion', 'cushionRange', 'wear'].forEach(function (d) {
+      if (dimAvailable(ctx, d)) dims[d] = groupBy(ctx, d, metric, DIMS[d].cat ? 'excess' : 'order');
+    });
+    return {
+      from: ctx.from, to: ctx.to, metric: metric, S: S, overall: overall, all: all, gap: gap,
+      months: trend(ctx, 'month', metric), dims: dims, types: ctx.types,
+      hot: findHotspots(ctx, metric), maint: maintEffects(ctx, metric), dies: dieStatus(ctx, metric),
+      hasMaint: ctx.maint.length > 0
+    };
+  }
+
+  /* ── 15. 값 가리기 (외부 AI 에 금형·모델·메이커·작업자·로트 이름을 보내지 않음) ──
+     「금형1」「메이커2」 같은 별칭으로 바꾸고 대응표는 이 브라우저에만 둡니다. 같은 값은 늘 같은 별칭. */
+  var MASK_CATS = { die: '금형', model: '모델', maker: '메이커', worker: '작업자', lot: '로트' };
+  function assignAliases(map, cat, values) {
+    var pre = MASK_CATS[cat], out = {}, used = 0;
+    var cur = (map && map[cat]) || {};
+    Object.keys(cur).forEach(function (v) {
+      var m = new RegExp('^' + pre + '(\\d+)$').exec(cur[v]);
+      if (m) { out[v] = cur[v]; used = Math.max(used, +m[1]); }
+    });
+    uniq((values || []).map(str).filter(Boolean)).sort(cmp).forEach(function (v) { if (!out[v]) out[v] = pre + (++used); });
+    return out;
+  }
+  function assignAllAliases(map, records) {
+    var o = {};
+    Object.keys(MASK_CATS).forEach(function (cat) { o[cat] = assignAliases(map, cat, (records || []).map(function (r) { return r[cat]; })); });
+    return o;
+  }
+  function escRe(s) { return s.replace(/[.*+?^${}()|[\]\\\/-]/g, '\\$&'); }
+  function maskable(v) { return /[^0-9]/.test(v) ? v.length >= 2 : v.length >= 6; }
+  /* AI 답 → 원래 이름. 「금형3」만 바꾸고 「금형 3개」「금형3개」처럼 수를 세는 말은 그대로 둡니다 */
+  function unmaskText(text, aliases) {
+    var back = {};
+    Object.keys(aliases || {}).forEach(function (cat) { Object.keys(aliases[cat] || {}).forEach(function (v) { back[aliases[cat][v]] = v; }); });
+    var pres = Object.keys(MASK_CATS).map(function (c) { return MASK_CATS[c]; }).join('|');
+    return String(text == null ? '' : text).replace(new RegExp('(' + pres + ')(\\d+)(?![0-9개건종가명대번곳])', 'g'), function (all) { return back[all] || all; });
+  }
+  /* 안전망 — 프롬프트에 원래 이름이 남았는지 */
+  function findLeaks(text, aliases) {
+    var s = String(text || ''), out = [];
+    Object.keys(aliases || {}).forEach(function (cat) {
+      Object.keys(aliases[cat] || {}).forEach(function (v) {
+        if (!maskable(v)) return;
+        var re = new RegExp('(^|[^0-9A-Za-z])' + escRe(v) + '(?![0-9A-Za-z])');
+        if (re.test(s)) out.push(v);
+      });
+    });
+    return uniq(out);
+  }
+
+  /* ── 16. AI 프롬프트 — 계산된 사실만, 원인은 「추정」으로 ─────── */
+  function buildAiPrompt(an, aliases) { return buildAiPromptInfo(an, aliases).prompt; }
+  function buildAiPromptInfo(an, aliases) {
+    var used = {};
+    function A(cat, v) {
+      if (!aliases || !aliases[cat] || !aliases[cat][v]) return v;
+      (used[cat] || (used[cat] = {}))[v] = aliases[cat][v];
+      return aliases[cat][v];
+    }
+    var S = an.S, o = an.overall, L = [];
+    L.push('너는 Deep drawing(Hydro press) 공정의 품질 분석 보조야. 아래 [사실]은 작업일보 엑셀에서 도구가 계산한 값이야.');
+    L.push('[사실]에 있는 숫자만 근거로 삼아줘. 숫자를 새로 만들거나 바꾸지 말아줘.');
+    L.push('「겹침」이 적힌 조건은 다른 조건(금형·메이커 등)과 작업이 겹쳐 있어서, 어느 쪽 때문인지 이 숫자만으로는 가를 수 없다는 뜻이야.');
+    L.push('작업일보에는 원인이 적혀 있지 않아. 그래서 원인은 모두 「추정」이라고 표시하고, 왜 그렇게 추정하는지 [사실]의 숫자를 함께 적어줘.');
+    L.push('불량률은 모두 「불량 합계 ÷ 작업수량 합계」(작업량 가중)이고, 「표본 적음」 표시가 붙은 묶음은 결론에 쓰지 말아줘.');
+    if (aliases) L.push('금형·모델·소재 메이커·작업자 이름은 보안상 「금형1」「메이커2」 같은 별칭으로 바꿔 두었어. 답에서도 별칭을 띄어 쓰지 말고 그대로 써줘(실제 이름을 짐작하지 말아줘).');
+    L.push('');
+    L.push('[사실]');
+    L.push('- 기간: ' + an.from + ' ~ ' + an.to + ' · 보는 불량: ' + metricLabel(an.metric));
+    L.push('- 전체: 작업수량 ' + fmtNum(o.qty) + '개, ' + metricLabel(an.metric) + ' ' + fmtNum(o.cnt) + '개, 불량률 ' + pctText(o.rate, 2) + ' (작업 ' + o.rows + '행, ' + o.days + '일)');
+    L.push('- 목표 불량률 ' + pctText(S.target, 1) + ' (지금 수준이라고 적은 값 약 ' + pctText(S.current, 0) + ') → 목표에 맞추려면 이 기간에 불량을 약 ' + fmtNum(round(Math.max(0, an.gap || 0), 0)) + '개 줄여야 함');
+    if (an.metric === 'all' && an.types.length) {
+      var a = an.all;
+      L.push('- 불량 유형별: ' + an.types.map(function (t) { return t + ' ' + fmtNum(a.types[t] || 0) + '개(' + pctText(a.qty ? (a.types[t] || 0) / a.qty : null, 2) + ')'; }).join(', ') + (a.untyped ? ', 유형 미기록 ' + fmtNum(a.untyped) + '개' : ''));
+    }
+    L.push('- 월별 불량률: ' + an.months.map(function (m) { return m.key + ' ' + pctText(m.rate, 2) + '(작업 ' + fmtNum(m.qty) + ')'; }).join(', '));
+    function dimLine(d, n) {
+      var g = an.dims[d]; if (!g) return;
+      var D = DIMS[d];
+      var rows = D.cat ? g.rows.slice().sort(function (x, y) { return y.excess - x.excess; }).slice(0, n || 6) : g.rows;
+      L.push('- ' + D.label + '별: ' + rows.map(function (r) {
+        return (D.mask ? A(D.mask, r.label) : r.label) + ' ' + pctText(r.rate, 2) + '(작업 ' + fmtNum(r.qty) + (r.small ? ', 표본 적음' : '') + ')';
+      }).join(', ') + (D.cat && g.rows.length > rows.length ? ' 외 ' + (g.rows.length - rows.length) + '개' : ''));
+    }
+    ['season', 'die', 'maker', 'spec', 'model', 'worker', 'main', 'mainRange', 'cushion', 'cushionRange', 'wear'].forEach(function (d) { dimLine(d); });
+    if (!an.dims.wear) L.push('- 금형 누적 작업량: 금형 보수·교체 이력이 없어 계산하지 않음');
+    var hot = an.hot.list;
+    L.push('- 규칙으로 찾은 「불량이 몰린 조건」 ' + hot.length + '건 (기준: 표본 작업 ' + fmtNum(S.minQty) + '개·' + S.minRows + '행 이상, 전체의 ' + S.minLift + '배 이상, 95% 하한도 전체보다 높음)');
+    hot.forEach(function (h, i) {
+      var ov = overlapText(h, A);
+      L.push('  ' + (i + 1) + '. [' + m4Text(h.m4) + '] ' + condText(h.parts, A) + ' — ' + hotEvidence(h, an.hot.overall) + (ov ? ' / 겹침: ' + ov : ''));
+    });
+    if (!hot.length) L.push('  (기준을 넘은 조건 없음)');
+    if (an.maint.length) {
+      L.push('- 금형 보수·교체 전후 ' + S.windowDays + '일 불량률: ' + an.maint.filter(function (m) { return m.before.rows && m.after.rows; }).map(function (m) {
+        return A('die', m.die) + ' ' + m.date + ' ' + m.kind + ' 전 ' + pctText(m.before.rate, 2) + ' → 후 ' + pctText(m.after.rate, 2) + (m.enough ? '' : '(표본 적음)');
+      }).join('; '));
+      var th = an.dies.filter(function (d) { return d.threshold != null; });
+      if (th.length) L.push('- 보수 직후보다 불량률이 ' + S.minLift + '배 이상 높아진 누적 작업량 구간(과거 기록, 참고): ' + th.map(function (d) {
+        return A('die', d.die) + ' 보수 후 ' + fmtNum(d.threshold) + '개~ (보수 직후 ' + pctText(d.fresh, 2) + ', 지금 누적 ' + fmtNum(d.cumNow) + '개)';
+      }).join(', '));
+    }
+    L.push('');
+    L.push('[요청] 다음 순서로 한국어로 짧게 정리해줘.');
+    L.push('1. 한 줄 요약 (지금 불량률과 목표의 차이)');
+    L.push('2. 4M(사람·설비/금형·소재·방법)과 계절로 나눠, 불량이 몰린 조건과 근거 숫자 (조건마다 [사실]의 숫자를 그대로 인용)');
+    L.push('3. 원인 추정 — 소재 문제 / 프레스 압력 문제 / 금형 보수 시점 가운데 어디에 가까운지, 각각 「추정」으로');
+    L.push('4. 현장에서 확인할 것 (조건마다 2~3개: 소재 성적서·로트, 압력 설정값과 실제값, 금형 마모·보수 기록 등)');
+    L.push('5. 불량률을 목표 쪽으로 낮추기 위해 다음 달에 해 볼 것 (데이터로 효과를 다시 잴 수 있는 것만)');
+    L.push('확실하지 않은 것은 「확인 필요」라고 적어줘.');
+    var text = L.join('\n');
+    return { prompt: text, map: used, leaks: aliases ? findLeaks(text, aliases) : [] };
+  }
+
+  /* ── 17. 보고서 (글자) — 화면·Word·인쇄·엑셀이 같은 내용을 씁니다 ── */
+  function buildReport(an, aiText) {
+    var S = an.S, o = an.overall, L = [];
+    L.push('Deep drawing 불량률 분석 보고 — ' + an.from + ' ~ ' + an.to);
+    L.push('');
+    L.push('1. 총괄 (' + metricLabel(an.metric) + ')');
+    L.push('  - 작업수량 ' + fmtNum(o.qty) + '개 · 불량 ' + fmtNum(o.cnt) + '개 · 불량률 ' + pctText(o.rate, 2) + ' (목표 ' + pctText(S.target, 1) + ')');
+    L.push('  - 목표까지 줄일 불량 약 ' + fmtNum(round(Math.max(0, an.gap || 0), 0)) + '개 · 목표를 넘은 달 ' + an.months.filter(function (m) { return m.overTarget; }).length + ' / ' + an.months.length + '개월');
+    if (an.metric === 'all' && an.types.length) L.push('  - 유형별: ' + an.types.map(function (t) { return t + ' ' + fmtNum(an.all.types[t] || 0) + '개'; }).join(', ') + (an.all.untyped ? ', 유형 미기록 ' + fmtNum(an.all.untyped) + '개' : ''));
+    L.push('');
+    L.push('2. 월별 불량률');
+    an.months.forEach(function (m) { L.push('  - ' + monthLabel(m.key) + ': 작업 ' + fmtNum(m.qty) + ' · 불량 ' + fmtNum(m.cnt) + ' · ' + pctText(m.rate, 2) + (m.overTarget ? ' (목표 초과)' : '')); });
+    L.push('');
+    L.push('3. 금형·소재별 불량률 (작업량 가중, 기대보다 많은 불량 순)');
+    ['die', 'maker', 'spec', 'model'].forEach(function (d) {
+      var g = an.dims[d]; if (!g) return;
+      L.push('  [' + DIMS[d].label + ']');
+      g.rows.slice(0, 8).forEach(function (r) { L.push('  - ' + r.label + ': 작업 ' + fmtNum(r.qty) + ' · 불량 ' + fmtNum(r.cnt) + ' · ' + pctText(r.rate, 2) + (r.small ? ' (표본 적음)' : '')); });
+    });
+    L.push('');
+    L.push('4. 불량이 몰린 조건 (4M·계절)');
+    if (!an.hot.list.length) L.push('  - 기준을 넘은 조건이 없습니다.');
+    an.hot.list.forEach(function (h) { var ov = overlapText(h); L.push('  - [' + m4Text(h.m4) + '] ' + condText(h.parts) + ': ' + hotEvidence(h, an.hot.overall) + (ov ? ' (겹침: ' + ov + ')' : '')); });
+    L.push('  ※ 상관을 보여 줄 뿐 원인을 확정하지 않습니다. 현장 확인이 필요합니다.');
+    L.push('');
+    L.push('5. 금형 보수·교체');
+    if (!an.maint.length) L.push('  - 보수·교체 이력이 없어 전후 비교를 하지 않았습니다(설정에서 넣을 수 있습니다).');
+    an.maint.forEach(function (m) {
+      L.push('  - ' + m.die + ' ' + m.date + ' ' + m.kind + ': ' + (m.before.rows ? '전 ' + S.windowDays + '일 ' + pctText(m.before.rate, 2) : '전 기록 없음(데이터 시작 전)') + ' → 후 ' + pctText(m.after.rate, 2) + (m.enough ? '' : ' (표본 적음)'));
+    });
+    an.dies.filter(function (d) { return d.threshold != null; }).forEach(function (d) {
+      L.push('  - 참고: ' + d.die + ' 은 과거 보수 후 누적 ' + fmtNum(d.threshold) + '개 구간부터 불량률이 보수 직후(' + pctText(d.fresh, 2) + ')의 ' + S.minLift + '배 이상이었습니다. 지금 누적 ' + fmtNum(d.cumNow) + '개.');
+    });
+    if (aiText && str(aiText)) {
+      L.push('');
+      L.push('6. AI 분석 의견 (검토 후 사용)');
+      str(aiText).split('\n').forEach(function (s) { L.push('  ' + s); });
+    }
+    return L.join('\n');
+  }
+
+  /* 엑셀 내보내기용 표 */
+  function groupToAoa(g) {
+    var aoa = [[g.label + '별 불량률 (' + metricLabel(g.metric) + ', 작업량 가중)'], [g.label, '행', '작업일', '작업수량', '불량수량', '불량률(%)', '전체 대비(배)', '기대보다 많은 불량', '불량 비중(%)', '표본']];
+    g.rows.forEach(function (r) {
+      aoa.push([r.label, r.rows, r.days, r.qty, r.cnt, r.rate == null ? '' : round(r.rate * 100, 2), r.lift == null ? '' : round(r.lift, 2), r.excess == null ? '' : round(r.excess, 0), r.share == null ? '' : round(r.share * 100, 1), r.small ? '표본 적음' : '']);
+    });
+    aoa.push(['전체', g.overall.rows, g.overall.days, g.overall.qty, g.overall.cnt, g.overall.rate == null ? '' : round(g.overall.rate * 100, 2), 1, 0, 100, '']);
+    return aoa;
+  }
+  function trendToAoa(list, title) {
+    var aoa = [[title], ['기간', '행', '작업수량', '불량수량', '불량률(%)', '목표 초과']];
+    list.forEach(function (m) { aoa.push([m.key, m.rows, m.qty, m.cnt, m.rate == null ? '' : round(m.rate * 100, 2), m.overTarget ? '초과' : '']); });
+    return aoa;
+  }
+  function recordsToAoa(records, types) {
+    types = types || typeList(records);
+    var aoa = [['작업일자', '작업자', 'Main 압력', '쿠션 압력', '금형', '작업모델', '소재 메이커', '소재규격', '소재 로트', '작업수량', '불량수량', '불량률(%)'].concat(types).concat(['비고', '원본 파일'])];
+    (records || []).forEach(function (r) {
+      aoa.push([r.date, r.worker, r.main, r.cushion, r.die, r.model, r.maker, r.spec, r.lot, r.qty, r.defect, round(r.defect / r.qty * 100, 2)]
+        .concat(types.map(function (t) { return (r.types && r.types[t]) || 0; })).concat([r.note, r.file]));
+    });
+    return aoa;
+  }
+
+  /* ── 18. 저장 형식 ─────────────────────────────────────────── */
+  function emptyDb() {
+    return { schemaVersion: SCHEMA_VERSION, records: [], files: [], settings: cleanSettings({}), maint: [], aliases: {}, mask: true, aiNotes: {}, sample: false };
+  }
+  function restoreDb(o) {
+    var db = emptyDb();
+    if (!o || typeof o !== 'object') return db;
+    if (Array.isArray(o.records)) db.records = sortRecords(o.records.filter(function (r) { return r && r.date && r.die && r.qty > 0; }).map(function (r) {
+      r.types = r.types && typeof r.types === 'object' ? r.types : {};
+      if (!r.key) r.key = baseKey(r) + '#1';
+      return r;
+    }));
+    if (Array.isArray(o.files)) db.files = o.files;
+    db.settings = cleanSettings(o.settings || {});
+    db.maint = cleanMaint(o.maint);
+    if (o.aliases && typeof o.aliases === 'object') Object.keys(MASK_CATS).forEach(function (c) { var a = assignAliases(o.aliases, c, []); if (Object.keys(a).length) db.aliases[c] = a; });
+    if (o.mask === false) db.mask = false;
+    if (o.aiNotes && typeof o.aiNotes === 'object') db.aiNotes = o.aiNotes;
+    db.sample = !!o.sample;
+    return db;
+  }
+
+  return {
+    SCHEMA_VERSION: SCHEMA_VERSION, FIELDS: FIELDS, DEFECT_TYPES: DEFECT_TYPES, DEFAULT_SETTINGS: DEFAULT_SETTINGS, SEASONS: SEASONS, M4: M4, M4_SHORT: M4_SHORT, DIMS: DIMS, MASK_CATS: MASK_CATS,
+    norm: norm, toNum: toNum, toISO: toISO, addDays: addDays, daysBetween: daysBetween, seasonOf: seasonOf, monthOf: monthOf, monthLabel: monthLabel, colName: colName, round: round,
+    matchField: matchField, matchType: matchType, detectColumns: detectColumns, parseRows: parseRows, parseSheet: parseSheet, pickSheet: pickSheet, headerSignature: headerSignature,
+    mergeRecords: mergeRecords, sortRecords: sortRecords, monthsOf: monthsOf, monthCoverage: monthCoverage, dateRange: dateRange,
+    cleanSettings: cleanSettings, cleanMaint: cleanMaint, parseMaintText: parseMaintText, computeWear: computeWear,
+    aggregate: aggregate, typeList: typeList, metricLabel: metricLabel, wilson: wilson, niceStep: niceStep, makeBins: makeBins, binOf: binOf,
+    buildContext: buildContext, dimValue: dimValue, dimAvailable: dimAvailable, groupBy: groupBy, crossTab: crossTab, trend: trend,
+    findHotspots: findHotspots, m4Text: m4Text, condText: condText, overlapText: overlapText, hotEvidence: hotEvidence, maintEffects: maintEffects, dieStatus: dieStatus, analyze: analyze,
+    assignAliases: assignAliases, assignAllAliases: assignAllAliases, unmaskText: unmaskText, findLeaks: findLeaks,
+    buildAiPrompt: buildAiPrompt, buildAiPromptInfo: buildAiPromptInfo, buildReport: buildReport,
+    groupToAoa: groupToAoa, trendToAoa: trendToAoa, recordsToAoa: recordsToAoa, fmtNum: fmtNum, pctText: pctText,
+    emptyDb: emptyDb, restoreDb: restoreDb
+  };
+});
