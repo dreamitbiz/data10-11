@@ -512,6 +512,97 @@ test('탭의 칸 출처 — 두 줄 머리 「소재」 아래 메이커·규격
   assert.deepEqual(lt.list, [{ text: 'I열 「소재 lot」', files: 2 }]);
   assert.equal(L.columnSources(files, 'worker').list[0].text, 'B열 「작업자」');
 });
+console.log('실제 작업일보 머리 이름 점검 (2026-10-27) — 소재 메이커 · 소재규격');
+const MK = ['소재사A', '소재사B', '소재사C', '소재사A', '소재사B', '소재사C'];
+const SP = ['STS304 0.8t', 'SPCC 1.2T', 'STS430 1.0t', 'AL5052 1.5mm', 'SPHC 2.0t', 'STS304 0.8t'];
+// 작업일자 · 작업자 · 금형 · (소재 칸들) · 작업수량 · 불량수량
+function sheetWith(heads, cols) {
+  const aoa = [['작업일자', '작업자', '금형', ...heads, '작업수량', '불량수량']];
+  for (let i = 0; i < 6; i++) aoa.push(['2026-01-0' + (i + 1), '작업자A', 'D-' + i, ...cols.map(c => c[i]), 1000, 10 + i]);
+  return aoa;
+}
+const uniq = a => [...new Set(a)];
+function rightPlace(aoa, msg) {
+  const p = L.parseSheet(aoa);
+  assert.deepEqual(uniq(p.records.map(r => r.maker)), uniq(MK), msg + ' — 소재 메이커 값');
+  assert.deepEqual(uniq(p.records.map(r => r.spec)), uniq(SP), msg + ' — 소재규격 값');
+  assert.ok(!p.det.warnings.some(w => /한 번 더/.test(w)), msg + ' — 소재 칸을 「한 번 더」로 버리지 않음: ' + p.det.warnings.join(' / '));
+  assert.ok(!(p.det.material && p.det.material.warn), msg + ' — 어긋남 알림 없음');
+  return p;
+}
+test('머리 이름 — 「소재 | 규격」「소재 | 소재규격」: 「소재」 = 메이커, 「규격」 = 규격 (전에는 「소재」 가 규격을 차지하고 「규격」 은 버려짐)', () => {
+  rightPlace(sheetWith(['소재', '규격'], [MK, SP]), '소재 | 규격');
+  rightPlace(sheetWith(['소재', '소재규격'], [MK, SP]), '소재 | 소재규격');
+  rightPlace(sheetWith(['소재', '소재 lot', '규격'], [MK, MK.map((m, i) => 'L-' + i), SP]), '소재 | 소재 lot | 규격 (작업일보 순서)');
+});
+test('머리 이름 — 순서를 바꿔도 「규격 | 소재」, 「소재 사양 | 소재명」', () => {
+  rightPlace(sheetWith(['규격', '소재'], [SP, MK]), '규격 | 소재');
+  rightPlace(sheetWith(['소재명', '소재 사양'], [MK, SP]), '소재명 | 소재 사양');
+  rightPlace(sheetWith(['소재 사양', '소재명'], [SP, MK]), '소재 사양 | 소재명');
+});
+test('머리 이름 — 「원소재 | 제조사」「자재 | 공급업체」: 회사 쪽이 메이커, 남은 소재 칸이 규격', () => {
+  rightPlace(sheetWith(['원소재', '제조사'], [SP, MK]), '원소재 | 제조사');
+  rightPlace(sheetWith(['자재', '공급업체'], [SP, MK]), '자재 | 공급업체');
+  rightPlace(sheetWith(['공급사', '재질'], [MK, SP]), '공급사 | 재질');
+});
+test('머리 이름 — 영어: Material | Spec, Supplier | Material, Maker | Grade', () => {
+  rightPlace(sheetWith(['Material', 'Spec'], [MK, SP]), 'Material | Spec');
+  rightPlace(sheetWith(['Supplier', 'Material'], [MK, SP]), 'Supplier | Material');
+  rightPlace(sheetWith(['Maker', 'Grade'], [MK, SP]), 'Maker | Grade');
+});
+test('머리 이름 — 두 줄 병합 「소재」 아래 「메이커」「규격」(lot 없음) · 「소재 | 소재 메이커 | 소재규격」 은 구체 이름이 이김', () => {
+  const aoa = [['작업일자', '작업자', '금형', '소재', null, '작업수량', '불량수량'], [null, null, null, '메이커', '규격', null, null]];
+  for (let i = 0; i < 6; i++) aoa.push(['2026-01-0' + (i + 1), '작업자A', 'D-' + i, MK[i], SP[i], 1000, 10 + i]);
+  rightPlace(aoa, '두 줄 병합');
+  const p = L.parseSheet(sheetWith(['소재', '소재 메이커', '소재규격'], [MK.map(() => '냉연'), MK, SP]));
+  assert.deepEqual([p.det.map.maker, p.det.map.spec], [4, 5], '구체 이름(소재 메이커 · 소재규격)이 연결됨');
+  assert.deepEqual(uniq(p.records.map(r => r.maker)), uniq(MK));
+});
+test('값 보기 — 머리가 둘 다 애매하면(「재질 | 소재」) 아래 값으로: 회사 이름 = 메이커, STS304 0.8t = 규격', () => {
+  rightPlace(sheetWith(['재질', '소재'], [MK, SP]), '재질(회사 이름) | 소재(규격 값)');
+  rightPlace(sheetWith(['소재', '재질'], [SP, MK]), '소재(규격 값) | 재질(회사 이름)');
+  // 소재 칸 하나뿐: 값이 회사 이름이면 메이커, 규격 값이면 규격
+  let p = L.parseSheet(sheetWith(['소재'], [MK]));
+  assert.equal(p.det.map.maker, 3); assert.equal(p.det.map.spec, undefined);
+  p = L.parseSheet(sheetWith(['소재'], [SP]));
+  assert.equal(p.det.map.spec, 3); assert.equal(p.det.map.maker, undefined);
+  assert.equal(L.valueKind(['STS304 0.8t', 'SPCC 1.2T', 'AL5052 1.5mm', '0.8t', 'SUS430 1.0×1219']), 'spec');
+  assert.equal(L.valueKind(['소재사A', '소재사B', '㈜가나금속', 'ABC Steel', '소재사A']), 'maker');
+  assert.equal(L.valueKind(['A-2601', 'B-2602', 'C-2603']), null, '로트 번호는 어느 쪽도 아님');
+});
+test('값 보기 — 머리는 「메이커 | 규격」 인데 값이 뒤바뀌어 있으면 연결은 머리대로 두고 「두 칸 바꾸기」 알림, 바꾸면 알림 없음', () => {
+  const aoa = sheetWith(['메이커', '규격'], [SP, MK]);
+  const p = L.parseSheet(aoa);
+  assert.deepEqual([p.det.map.maker, p.det.map.spec], [3, 4], '머리 이름대로 연결');
+  assert.ok(p.det.material.swap, '바꾸기 제안'); assert.ok(/소재 메이커 칸에 규격처럼 보이는 값/.test(p.det.material.warn));
+  assert.ok(p.det.warnings.some(w => /열 연결을 확인해 주세요/.test(w)));
+  assert.deepEqual(p.det.material.maker.samples.slice(0, 3), SP.slice(0, 3), '예시 값 3개');
+  const q = L.parseSheet(aoa, { overrides: { maker: 4, spec: 3 } });
+  assert.deepEqual(uniq(q.records.map(r => r.maker)), uniq(MK)); assert.ok(!q.det.material.warn, '바꾼 뒤 알림 없음');
+  // 메이커 칸이 없고 규격 칸에 회사 이름만 있으면 — 바꿀 칸은 없지만 알림
+  const r = L.parseSheet(sheetWith(['규격'], [MK]));
+  assert.ok(/소재규격 칸에 메이커/.test(r.det.material.warn || '')); assert.ok(!r.det.material.swap);
+});
+test('쌓인 자료 점검 — 메이커·규격 값이 뒤바뀐 행을 알아보고 「두 칸 바꾸기」로 고침(열쇠도 새로)', () => {
+  const p = L.parseSheet(sheetWith(['메이커', '규격'], [SP, MK]));
+  const mc = L.materialCheck(p.records);
+  assert.ok(mc.swap && /소재 메이커 칸에 규격처럼/.test(mc.warn));
+  const fixed = L.swapMaterial(p.records);
+  assert.deepEqual(uniq(fixed.map(r => r.maker)), uniq(MK)); assert.ok(!L.materialCheck(fixed).warn);
+  assert.ok(fixed.every(r => r.key.startsWith([r.date, r.die, r.model, r.worker, r.maker, r.spec].join('|'))), '열쇠도 바뀐 값으로');
+  assert.equal(new Set(fixed.map(r => r.key)).size, fixed.length);
+  assert.ok(!L.materialCheck(L.parseSheet(TINY).records).warn, '바른 자료는 알림 없음');
+  // 옛 결함 모양(메이커 비고 규격에 회사 이름) — 바꿀 수 없으니 다시 가져오기 안내
+  const old = L.materialCheck(OLD_PAYLOAD.records.concat(OLD_PAYLOAD.records, OLD_PAYLOAD.records));
+  assert.ok(old.warn && !old.swap);
+});
+test('열 읽기 판 3 — 오늘 오전 판(2)으로 가져온 행도 다시 가져오기 알림, 고친 열 연결은 머리행마다 기억', () => {
+  assert.ok(L.PARSER_VERSION >= 3);
+  const db = L.restoreDb({ records: [{ date: '2026-01-05', die: 'D', qty: 10, defect: 1, maker: '', spec: '소재사A', pv: 2, key: 'k#1' }], files: [{ name: 'a.xlsx', parser: 2 }], colOverrides: { 'x|y': { maker: 4, spec: 3 } } });
+  assert.equal(L.importStatus(db).stale, true);
+  assert.deepEqual(db.colOverrides, { 'x|y': { maker: 4, spec: 3 } }, '되살리기 뒤에도 열 연결 기억');
+  assert.deepEqual(L.emptyDb().colOverrides, {});
+});
 const { versions } = await import('../scripts/bump-version.mjs');
 test('판 맞추기 — index.html ?v= · logic.js · app.js · sample-data.js 가 같은 판 (scripts/bump-version.mjs)', () => {
   const v = versions();

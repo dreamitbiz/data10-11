@@ -9,11 +9,21 @@ const breaks = [
   ['옛 판 자료를 알아보지 못함(행의 판 안 봄)', 'js/logic.js', "if (!(Number(r.pv) >= PARSER_VERSION)) out.oldRows++;", "", 'node'],
   ['파일 목록만 보고 판단(다시 넣어 남은 옛 행 놓침)', 'js/logic.js', "out.stale = out.oldRows > 0;", "out.stale = out.oldFiles.length > 0;", 'node'],
   ['행에 열 읽기 판을 안 적음', 'js/logic.js', "res.records.forEach(function (r) { r.pv = PARSER_VERSION; });", "", 'node'],
-  ['칸 출처를 머리 글 대신 첫 머리로', 'js/logic.js', "head: (det.headers && det.headers[c]) || ''", "head: (det.headers && det.headers[0]) || ''", 'node'],
+  ['칸 출처를 머리 글 대신 첫 머리로', 'js/logic.js', "i: c, head: (det.headers && det.headers[c]) || ''", "i: c, head: (det.headers && det.headers[0]) || ''", 'node'],
   ['app.js 판만 올리고 logic.js 는 그대로', 'js/app.js', "var APP_VERSION = '", "var APP_VERSION = 'x", 'node'],
   ['빠른 기간 단추를 예전 계산으로(app.js)', 'js/app.js', "var f0 = months ? L.monthsBackStart(r.to, months) : r.from;", "var f0 = months ? L.addDays(r.to, -Math.round(months * 30.4) + 1) : r.from;", 'browser'],
   ['판이 섞여도 그대로 계산(판 맞추기 빼기)', 'js/app.js', "if (mixed.length || !S || !C || !AIP) {", "if (false) {", 'browser'],
   ['옛 판 알림 빼기', 'js/app.js', "add(main, staleBanner());", "", 'browser'],
+  // 2026-10-27 실제 작업일보 머리 이름 점검
+  ['「소재」를 예전처럼 규격 이름으로(= 고치기 전)', 'js/logic.js', "'강종', 'spec',", "'강종', '소재', '재질', 'spec',", 'node'],
+  ['「원소재」「자재」를 소재 칸으로 알아보지 않음(= 고치기 전)', 'js/logic.js', "'원소재', '원자재', '원자재명', '자재',", "", 'node'],
+  ['애매한 소재 칸에서 값 보기 빼기', 'js/logic.js', "kind: valueKind(columnValues(aoa, hr, h.col, 200)) }; });", "kind: null }; });", 'node'],
+  ['메이커·규격 값 어긋남 알림 빼기', 'js/logic.js', "out.material = materialCheckCols(aoa, out);", "out.material = {};", 'node'],
+  ['열 읽기 판을 2 그대로(오전 판 자료 알림 없음)', 'js/logic.js', "var PARSER_VERSION = 3;", "var PARSER_VERSION = 2;", 'node'],
+  ['쌓인 행 바꾸기에서 열쇠를 그대로', 'js/logic.js', "o.key = baseKey(o) + '#' +", "o.key = r.key || baseKey(o) + '#' +", 'node'],
+  ['가져오기 「두 칸 바꾸기」가 아무것도 안 함', 'js/app.js', "setOverrides(it, { maker: det.map.spec, spec: det.map.maker });", "", 'browser'],
+  ['고친 열 연결을 기억하지 않음', 'js/app.js', "var saved = db.colOverrides && db.colOverrides[L.headerSignature(item.result.det)];", "var saved = null;", 'browser'],
+  ['② 쌓인 행 소재 알림 빼기', 'js/app.js', "        storedMaterialAlert(),\n", "", 'browser'],
   ['같은 이름 파일을 다시 넣어도 옛 파일 기록을 남김', 'js/app.js', "db.files = db.files.filter(function (f) { return f.name !== it.fileName; });", "", 'browser']
 ];
 const browser = process.argv.includes('--browser');

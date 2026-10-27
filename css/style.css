@@ -314,3 +314,9 @@ svg.chart.hbar .tick { font-size: 15px; }
 .quick-period .btn[aria-pressed="true"] { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
 .col-source { margin: 0 0 10px; }
 .stale-import { margin-bottom: 14px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+/* 소재 칸 확인(2026-10-27 실제 작업일보 머리 이름 점검) — 엑셀 열 → 소재 메이커 · lot · 규격, 값 3개씩 */
+.mat-check { border: 2px solid var(--line); border-radius: 12px; padding: 10px 12px; margin: 10px 0; background: #f7f9fc; }
+.mat-check.bad { border-color: var(--danger); background: #fdf3f2; }
+.mat-check h4 { margin: 0 0 6px; }
+.mat-check .alert { margin: 6px 0; }
+#materialAlert { margin: 8px 0; }

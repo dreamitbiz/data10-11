@@ -10,6 +10,7 @@
 //     두 줄 병합 머리(윗줄 「소재」 아래 「메이커」「규격」 + 「소재 lot」) xlsx 를 파일로 넣기 → 메이커·로트·규격 탭 = 원본 칸 값
 //  ⑥ 작업자·lot 칸이 없는 파일로 바꾸면(작업자 탭을 보던 중) 눌린 탭과 내용이 같은 기준
 //  ⑦ 옛 logic.js 가 섞여 들어오면(판 다름) 계산하지 않고 새로고침 안내
+//  ⑧ 실제 작업일보 머리 이름: 「소재 | 소재 lot | 규격」 xlsx → 소재 칸 확인 카드 · ② 메이커/규격 탭 = 원본 칸, 값이 뒤바뀐 「메이커 | 규격」 → 알림 · 두 칸 바꾸기 · 기억, ② 쌓인 행 바꾸기, 판 2 자료 알림
 // BREAK=1 이면 app.js 가 탭과 다른 기준으로 표를 그리게 바꿔(브라우저 안에서만) 검사가 잡는지 봅니다.
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -240,6 +241,72 @@ ok(!(await p2.locator('.tabs, table.list').count()), '판이 다를 때 표 · �
 await p2.close();
 await page.reload(); await page.waitForTimeout(200);
 ok((await page.textContent('.site-footer')).includes('판 2026-'), '바닥글에 판 표시');
+
+
+console.log('⑧ 실제 작업일보 머리 이름 — 「소재 | 소재 lot | 규격」 · 값이 뒤바뀐 「메이커 | 규격」 · 쌓인 행 바꾸기 · 판 2 자료');
+async function importOne(file, before) {
+  await go('#/import');
+  await page.locator('button', { hasText: '모든 데이터 지우기' }).click(); await page.waitForTimeout(200);
+  await page.setInputFiles('input[type=file][multiple]:not([webkitdirectory])', file); await page.waitForTimeout(800);
+  if (before) await before();
+  await page.locator('button', { hasText: /확인한 1개 파일 반영/ }).click(); await page.waitForTimeout(300);
+}
+async function tabValues(t) {
+  await go('#/table');
+  await page.locator('.tabs button', { hasText: new RegExp('^' + t + '$') }).click(); await page.waitForTimeout(60);
+  const s = await checkTable('머리 이름 ' + t);
+  return Object.fromEntries(s.rows.filter(r => r[0] !== '전체').map(r => [r[0], +r[3].replace(/,/g, '')]));
+}
+const want = (rows, ci) => { const m = {}; rows.forEach(r => { m[r[ci]] = (m[r[ci]] || 0) + r[9]; }); return m; };
+const same = (a, b) => JSON.stringify(Object.keys(a).sort().map(k => [k, a[k]])) === JSON.stringify(Object.keys(b).sort().map(k => [k, b[k]]));
+const HEAD_S = ['작업일자', '작업자', 'Main 압력', '쿠션 압력', '금형', '작업모델', '소재', '소재 lot', '규격', '작업수량', '불량수량'];
+const rawS = raw.map(r => [r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[8], r[7], r[9], r[10]]);   // G=메이커 값 · H=lot · I=규격 값
+const wbS = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wbS, XLSX.utils.aoa_to_sheet([HEAD_S, ...rawS]), '작업일보');
+const fS = path.join(tmp, '작업일보_소재_규격.xlsx'); fs.writeFileSync(fS, XLSX.write(wbS, { type: 'buffer', bookType: 'xlsx' }));
+await importOne(fS, async () => {
+  const card = await page.evaluate(() => { const c = document.querySelector('.mat-check'); return c && { t: c.textContent, bad: c.classList.contains('bad'), rows: [...c.querySelectorAll('tbody tr')].map(tr => [...tr.cells].map(td => td.textContent)) }; });
+  ok(card && card.rows[0][1].startsWith('G열') && card.rows[2][1].startsWith('I열') && !card.bad, '가져오기 「소재 칸 확인」 — 소재 메이커 ← G열 「소재」, 소재규격 ← I열 「규격」, 알림 없음 (' + (card && card.rows.map(r => r[1]).join(' / ')) + ')');
+  ok(card && card.rows[0][2].split(' · ').length === 3 && card.rows[0][2].includes('소재사A') && card.rows[2][2].includes('STS'), '예시 값 3개씩 (' + (card && card.rows[0][2] + ' | ' + card.rows[2][2]) + ')');
+});
+ok(same(await tabValues('소재 메이커'), want(rawS, 6)), '② 소재 메이커 탭 = 엑셀 G열 「소재」(회사 이름) 값');
+ok(same(await tabValues('소재규격'), want(rawS, 8)), '② 소재규격 탭 = 엑셀 I열 「규격」(STS…) 값');
+ok(same(await tabValues('소재 로트'), want(rawS, 7)), '② 소재 로트 탭 = 엑셀 H열 값');
+ok(!(await page.locator('#materialAlert').count()), '바르게 읽은 자료에는 ② 소재 알림 없음');
+
+// 머리는 「메이커 | 규격」인데 값이 뒤바뀐 파일 → 알림 + 「두 칸 바꾸기」
+const HEAD_W = ['작업일자', '작업자', 'Main 압력', '쿠션 압력', '금형', '작업모델', '메이커', '소재 lot', '규격', '작업수량', '불량수량'];
+const rawW = rawS.map(r => [r[0], r[1], r[2], r[3], r[4], r[5], r[8], r[7], r[6], r[9], r[10]]);   // G=규격 값 · I=회사 이름
+const wbW = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wbW, XLSX.utils.aoa_to_sheet([HEAD_W, ...rawW]), '작업일보');
+const fW = path.join(tmp, '작업일보_값뒤바뀜.xlsx'); fs.writeFileSync(fW, XLSX.write(wbW, { type: 'buffer', bookType: 'xlsx' }));
+await importOne(fW, async () => {
+  const t = await page.textContent('.mat-check');
+  ok(t.includes('소재 메이커 칸에 규격처럼 보이는 값') && t.includes('열 연결을 확인해 주세요'), '값이 뒤바뀐 파일 → 「소재 메이커 칸에 규격처럼 보이는 값이 있습니다 — 열 연결을 확인해 주세요」');
+  const sb = page.locator('.mat-check button', { hasText: '두 칸 바꾸기' });
+  ok(await sb.count() === 1, '가져오기 「소재 칸 확인」에 「두 칸 바꾸기」 단추');
+  if (await sb.count()) { await sb.click(); await page.waitForTimeout(200); }
+  const c2 = await page.evaluate(() => { const c = document.querySelector('.mat-check'); return { bad: c.classList.contains('bad'), m: c.querySelector('tbody tr').cells[1].textContent }; });
+  ok(!c2.bad && c2.m.startsWith('I열'), '「두 칸 바꾸기」 → 파일을 다시 읽어 메이커 ← I열, 알림 사라짐 (' + c2.m + ')');
+});
+ok(same(await tabValues('소재 메이커'), want(rawW, 8)) && same(await tabValues('소재규격'), want(rawW, 6)), '바꾼 뒤 ② 메이커 탭 = 회사 이름, 규격 탭 = 규격 값');
+const memo = await page.evaluate(() => JSON.parse(localStorage.getItem('data10-11.db')).colOverrides || {});
+ok(Object.values(memo).some(o => o.maker === 8 && o.spec === 6), '고친 열 연결을 머리행 모양마다 기억 (' + JSON.stringify(memo) + ')');
+await go('#/import');
+await page.setInputFiles('input[type=file][multiple]:not([webkitdirectory])', fW); await page.waitForTimeout(800);
+const again = await page.evaluate(() => document.querySelector('.mat-check').textContent);
+ok(again.includes('전에 고친 열 연결을 그대로') && !again.includes('규격처럼 보이는'), '같은 모양 파일을 다시 넣으면 고친 연결을 그대로 씀');
+await page.locator('button', { hasText: '취소' }).click(); await page.waitForTimeout(100);
+
+// 쌓인 행이 뒤바뀌어 있으면(② 화면) 알림 + 두 칸 바꾸기
+await page.evaluate(() => { const db = JSON.parse(localStorage.getItem('data10-11.db')); db.records = db.records.map(r => Object.assign({}, r, { maker: r.spec, spec: r.maker })); db.colOverrides = {}; localStorage.setItem('data10-11.db', JSON.stringify(db)); });
+await page.reload(); await page.waitForTimeout(300); await go('#/table');
+ok(await page.locator('#materialAlert').isVisible() && (await page.textContent('#materialAlert')).includes('소재 메이커 칸에 규격처럼'), '② 쌓인 행의 메이커 · 규격이 뒤바뀌면 알림');
+if (await page.locator('#materialAlert button').count()) { await page.locator('#materialAlert button', { hasText: '두 칸 바꾸기' }).click(); await page.waitForTimeout(300); }
+ok(!(await page.locator('#materialAlert').count()) && same(await tabValues('소재 메이커'), want(rawW, 8)), '② 「두 칸 바꾸기」 → 메이커 탭 = 회사 이름, 알림 사라짐');
+
+// 오늘 오전 판(열 읽기 판 2)으로 가져온 행 → 다시 가져오기 알림
+await page.evaluate(() => { const db = JSON.parse(localStorage.getItem('data10-11.db')); db.records.forEach(r => { r.pv = 2; }); db.files.forEach(f => { f.parser = 2; }); localStorage.setItem('data10-11.db', JSON.stringify(db)); });
+await page.reload(); await page.waitForTimeout(300);
+ok(await page.locator('#staleImport').isVisible(), '열 읽기 판 2 로 가져온 자료 → 「이전 판에서 가져온 자료입니다」 알림');
 
 await page.setViewportSize({ width: 390, height: 900 });
 await go('#/table');

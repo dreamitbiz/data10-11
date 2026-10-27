@@ -15,10 +15,12 @@
   var SCHEMA_VERSION = 1;
   /* 판(版) — index.html 의 ?v= · app.js 의 APP_VERSION · sample-data.js 와 같아야 합니다(scripts/bump-version.mjs 로 함께 올림).
      브라우저가 옛 파일과 새 파일을 섞어 쓰면(GitHub Pages 캐시 10분) 버튼과 결과가 어긋날 수 있어, app.js 가 시작할 때 맞춰 봅니다. */
-  var VERSION = '2026-10-27.4';
+  var VERSION = '2026-10-27.5';
   /* 열 읽기 판 — 가져온 파일마다 db.files[].parser 에 적습니다. 2 = 3차(두 줄 머리 「소재 ― 메이커·규격」 수정 · 소재 lot).
      이보다 낮거나 없는 파일로 쌓인 작업 행은 메이커·규격이 뒤바뀌어 있을 수 있어 다시 가져오라고 알립니다(기록에는 원본 칸이 없어 다시 읽을 수 없음). */
-  var PARSER_VERSION = 2;
+  var PARSER_VERSION = 3;
+  /* 3 = 2026-10-27 실제 작업일보 머리 이름 점검 — 「소재 | 규격」처럼 애매한 「소재」 머리가 소재규격을 먼저 차지하고 진짜 「규격」 칸을
+     「한 번 더 보입니다」로 버리던 결함(메이커 탭이 사라지고 규격 탭에 회사 이름). 판 2 로 읽은 행도 다시 가져오라고 알립니다. */
 
   /* ── 1. 열 이름 ────────────────────────────────────────────────
      제출 글의 작업일보 항목: 작업일자 · 작업자 · Hydro press main 압력 · 쿠션 압력 · 금형 · 작업모델 · 소재 메이커 · 소재규격 · 작업수량 · 불량수량.
@@ -35,14 +37,21 @@
     { id: 'press', label: '설비(프레스 호기)', req: false, aliases: ['설비', '설비명', '설비번호', '설비no', '프레스', '프레스호기', '호기', 'press', 'pressno', '장비', '장비명'] },
     { id: 'die', label: '금형', req: true, aliases: ['금형', '금형번호', '금형no', '금형명', '금형코드', 'die', 'dieno', '다이'] },
     { id: 'model', label: '작업모델', req: false, aliases: ['작업모델', '모델', '모델명', '제품', '제품명', '품번', '품명', '작업품번'] },
-    { id: 'maker', label: '소재 메이커', req: false, aliases: ['소재메이커', '메이커', '소재업체', '소재제조사', '제조사', 'maker', '소재maker', '공급사'] },
-    { id: 'spec', label: '소재규격', req: false, aliases: ['소재규격', '규격', '소재사양', '소재', 'spec', '재질규격', '재질'] },
+    // 소재 메이커 · 소재규격은 「그 칸이라고 분명한 이름」만 여기 둡니다. 「소재」「재질」「제조사」처럼 어느 쪽인지 애매한 이름은
+    // 아래 MATERIAL_HINTS 로 따로 모아, 분명한 칸을 먼저 연결한 뒤 남은 쪽 · 아래 값 모양으로 정합니다(resolveMaterial).
+    { id: 'maker', label: '소재 메이커', req: false, aliases: ['소재메이커', '메이커', '메이커명', '소재업체', '소재제조사', '소재공급사', '소재공급업체', '공급업체', '소재사', 'maker', 'makername', '소재maker', 'supplier', 'vendor', 'manufacturer'] },
+    { id: 'spec', label: '소재규격', req: false, aliases: ['소재규격', '규격', '소재사양', '사양', '소재스펙', '스펙', '재질규격', '강종', 'spec', 'specification', 'materialspec', 'grade'] },
     { id: 'lot', label: '소재 로트', req: false, aliases: ['소재로트', '로트', 'lot', 'lotno', '로트번호', '소재lot', 'heatno', '히트번호', 'coilno', '코일번호'] },
     { id: 'qty', label: '작업수량', req: true, aliases: ['작업수량', '생산수량', '투입수량', '작업량', '수량', '총수량', '생산량'] },
     { id: 'defect', label: '불량수량', req: true, aliases: ['불량수량', '불량', '불량수', 'ng수량', 'ng', '불량합계', '총불량', '불량계'] },
     { id: 'defectType', label: '불량유형(글자 한 칸)', req: false, aliases: ['불량유형', '불량구분', '불량내용', '불량현상', '불량명'] },
     { id: 'note', label: '비고', req: false, aliases: ['비고', '특이사항', '메모'] }
   ];
+  /* 애매한 소재 머리 — amb: 메이커일 수도 규격일 수도(「소재」「재질」), maker: 메이커 쪽으로 기우는 일반 이름(「제조사」 — 금형·설비 제조사일 수도 있어 분명하지는 않음) */
+  var MATERIAL_HINTS = {
+    amb: ['소재', '소재명', '원소재', '원자재', '원자재명', '자재', '자재명', '자재코드', '소재코드', '재료', '재질', '소재정보', 'material', 'materialname', 'mat'],
+    maker: ['제조사', '공급사', '제조업체', '제조사명', '공급사명']
+  };
   var FIELD_BY_ID = {};
   FIELDS.forEach(function (f) { FIELD_BY_ID[f.id] = f; });
 
@@ -143,8 +152,40 @@
     var isStd = /(기준|표준|std|spec)/.test(n);
     if (/쿠션|cushion/.test(n)) return isStd ? 'cushionSpec' : 'cushion';
     if (/(main|메인|hydro|주압)/.test(n) && /(압|press|pressure)/.test(n)) return isStd ? 'mainSpec' : 'main';
-    if (/메이커|maker/.test(n)) return 'maker';
+    if (/메이커|maker|supplier|vendor/.test(n)) return 'maker';
     if (/로트|lot/.test(n)) return 'lot';
+    if (/(소재|재질|자재|원자재|material).*(규격|사양|스펙|spec|grade)/.test(n)) return 'spec';
+    if (/소재.*(업체|제조|공급)/.test(n)) return 'maker';
+    return null;
+  }
+  function materialHint(text) {
+    var n = norm(text);
+    if (!n) return null;
+    if (MATERIAL_HINTS.amb.indexOf(n) >= 0) return 'amb';
+    if (MATERIAL_HINTS.maker.indexOf(n) >= 0) return 'maker';
+    return null;
+  }
+
+  /* 값 모양 — 소재규격처럼 보이는 값(STS304 0.8t · SPCC 1.2T · AL5052 1.5mm · 1.0×1219) / 메이커(회사) 이름처럼 보이는 값 */
+  var GRADE_RE = /(^|[^a-z])(sts|sus|spcc|spcd|spce|sphc|sphd|sphe|scp|saph|sgcc|secc|sghc|sgcd|swch|ss\d|sm\d|al\d|a\d{4}|c\d{4}|aisi|gi|ga|egi|hgi|cgi|dp\d|hsla)(?![a-z])/i;
+  var THICK_RE = /\d(\.\d+)?\s*(t|mm|㎜)(?![a-z])/i;
+  var DIM_RE = /\d\s*[x×*]\s*\d/i;
+  var MAT_WORD_RE = /(스테인리스|스텐|알루미늄|냉연|열연|아연|도금|갈바|강판|코일|판재|후판|박판)/;
+  var COMPANY_RE = /(㈜|\(주\)|주식회사|제철|철강|스틸|금속|메탈|상사|산업|공업|소재사|steel|metal|corp|inc\b|co\.|ltd)/i;
+  function looksSpec(v) { var s = str(v); return !!s && (GRADE_RE.test(s) || THICK_RE.test(s) || DIM_RE.test(s) || MAT_WORD_RE.test(s)); }
+  function looksMaker(v) {
+    var s = str(v);
+    if (!s || looksSpec(s)) return false;
+    if (COMPANY_RE.test(s)) return true;
+    return !/\d/.test(s) && /[a-z가-힣]/i.test(s);   // 숫자 없는 이름(로트 번호 · 수량은 아님)
+  }
+  /* 값 목록이 어느 쪽인지 — 'spec' | 'maker' | null(모름). 비지 않은 값이 3개 미만이면 모름 */
+  function valueKind(values) {
+    var n = 0, sp = 0, mk = 0;
+    (values || []).forEach(function (v) { if (str(v) === '') return; n++; if (looksSpec(v)) sp++; else if (looksMaker(v)) mk++; });
+    if (n < 3) return null;
+    if (sp / n >= 0.6) return 'spec';
+    if (mk / n >= 0.6 && sp / n <= 0.1) return 'maker';
     return null;
   }
 
@@ -163,7 +204,7 @@
       var row = aoa[r] || [], width = row.length;
       for (var k = r; k < Math.min(aoa.length, r + 3); k++) width = Math.max(width, (aoa[k] || []).length);
       var groups = groupsAbove(r, width);
-      var map = {}, typeCols = [], headers = [], dup = [];
+      var map = {}, typeCols = [], headers = [], dup = [], hints = [];
       for (var c = 0; c < width; c++) {
         var t = str(row[c]);
         var fid = matchField(t), ty = fid ? null : matchType(t);
@@ -175,8 +216,9 @@
         headers.push(label);
         if (fid) { if (map[fid] == null) map[fid] = c; else dup.push({ label: label, fid: fid }); }
         else if (ty && !typeCols.some(function (x) { return x.type === ty; })) typeCols.push({ type: ty, col: c });
+        else if (!ty && materialHint(t)) hints.push({ col: c, hint: materialHint(t), label: label });
       }
-      return { map: map, typeCols: typeCols, headers: headers, dup: dup, groups: groups };
+      return { map: map, typeCols: typeCols, headers: headers, dup: dup, groups: groups, hints: hints };
     }
     /* 두 줄 머리 — 윗줄이 머리행이고 아랫줄에 작은 머리가 있는 모양.
        예) 윗줄: 작업일자 | 압력(가로 병합) | | 소재(가로 병합) | | 작업수량 …   아랫줄: | Main | 쿠션 | 메이커 | 규격 | …
@@ -195,21 +237,23 @@
     }
     function readTwo(r) {
       var top = aoa[r] || [], sub = aoa[r + 1] || [], width = Math.max(top.length, sub.length);
-      var map = {}, typeCols = [], headers = [], dup = [], cur = '';
+      var map = {}, typeCols = [], headers = [], dup = [], hints = [], cur = '';
       for (var c = 0; c < width; c++) {
         var t = str(top[c]), b = str(sub[c]);
         if (t) cur = t; else if (!b) cur = '';
-        var g = t || cur, fid = null, ty = null, label = t;
+        var g = t || cur, fid = null, ty = null, label = t, hint = null;
         if (b) {
           fid = g ? matchField(g + b) : null; ty = fid || !g ? null : matchType(g + b);
           if (!fid && !ty) { fid = matchField(b); ty = fid ? null : matchType(b); }
           label = g && g !== b ? g + ' ' + b : b;
-        } else if (t) { fid = matchField(t); ty = fid ? null : matchType(t); }
+          if (!fid && !ty) hint = materialHint(b) || (g ? materialHint(g) : null);
+        } else if (t) { fid = matchField(t); ty = fid ? null : matchType(t); if (!fid && !ty) hint = materialHint(t); }
         headers.push(label);
         if (fid) { if (map[fid] == null) map[fid] = c; else dup.push({ label: label, fid: fid }); }
         else if (ty && !typeCols.some(function (x) { return x.type === ty; })) typeCols.push({ type: ty, col: c });
+        else if (hint) hints.push({ col: c, hint: hint, label: label });
       }
-      return { map: map, typeCols: typeCols, headers: headers, dup: dup, groups: [], two: true };
+      return { map: map, typeCols: typeCols, headers: headers, dup: dup, groups: [], two: true, hints: hints };
     }
     function scoreOf(rd) { return Object.keys(rd.map).length + (rd.typeCols.length ? 1 : 0); }
     function usable(m) { return m.date != null && m.qty != null && (m.defect != null || m.die != null); }
@@ -232,6 +276,7 @@
     }
     out.map = bestRead.map; out.typeCols = bestRead.typeCols; out.headers = bestRead.headers;
     if (bestRead.groups.length || bestRead.two) out.groupRow = best - 1;
+    resolveMaterial(aoa, best, out, bestRead.hints || []);
     // 같은 압력 칸이 두 번(예: 「Main 압력 설정」「Main 압력 실제」) — 「실제·측정」 쪽을 압력 값으로, 다른 쪽을 기준으로
     bestRead.dup = bestRead.dup.filter(function (d) {
       if (d.fid !== 'main' && d.fid !== 'cushion') return true;
@@ -251,11 +296,91 @@
       var v = overrides[fid];
       if (v === -1 || v === '' || v == null) delete out.map[fid]; else out.map[fid] = Number(v);
     });
+    out.material = materialCheckCols(aoa, out);
+    if (out.material.warn) out.warnings.unshift(out.material.warn);
     FIELDS.forEach(function (f) { if (f.req && out.map[f.id] == null) out.missing.push(f.id); });
     if (out.missing.length) out.warnings.push('꼭 필요한 열이 없습니다: ' + out.missing.map(function (id) { return FIELD_BY_ID[id].label; }).join(', ') + ' — 열 연결에서 골라 주세요.');
     var soft = ['main', 'cushion', 'maker', 'worker'].filter(function (id) { return out.map[id] == null; });
     if (soft.length) out.warnings.push('이 열이 없어 해당 분석이 비어 보입니다: ' + soft.map(function (id) { return FIELD_BY_ID[id].label; }).join(', ') + '. 있는데 못 찾았다면 열 연결에서 골라 주세요.');
     return out;
+  }
+
+  /* 머리행 아래 자료 줄에서 한 열의 값(비지 않은 것, 최대 n개, 합계 줄 제외) */
+  function columnValues(aoa, headerRow, col, n) {
+    var out = [];
+    if (col == null || headerRow < 0) return out;
+    for (var r = headerRow + 1; r < aoa.length && out.length < (n || 200); r++) {
+      var row = aoa[r] || [];
+      if (isSummaryRow(row)) continue;
+      var v = row[col];
+      if (v instanceof Date || Object.prototype.toString.call(v) === '[object Date]') v = toISO(v);
+      if (str(v) !== '') out.push(str(v));
+    }
+    return out;
+  }
+  /* 미리 보기용 — 서로 다른 값 앞에서 n개 */
+  function columnSamples(aoa, headerRow, col, n) {
+    var seen = {}, out = [];
+    columnValues(aoa, headerRow, col, 200).forEach(function (v) { if (out.length < (n || 3) && !seen[v]) { seen[v] = 1; out.push(v); } });
+    return out;
+  }
+  /* 애매한 소재 머리(「소재」「재질」「제조사」 …)를 메이커 · 규격 중 비어 있는 쪽에 — 분명한 이름이 먼저, 그다음 아래 값 모양, 그다음 이름이 기우는 쪽,
+     마지막으로 둘 다 비면 작업일보 순서(메이커 → 규격, 칸이 하나면 규격 — 예전 동작). 쓴 결정은 알림에 적어 열 연결 카드에서 보이게 합니다. */
+  function resolveMaterial(aoa, hr, out, hints) {
+    var used = {}; Object.keys(out.map).forEach(function (f) { used[out.map[f]] = 1; });
+    var cands = hints.filter(function (h) { return !used[h.col]; }).map(function (h) { return { col: h.col, hint: h.hint, label: h.label, kind: valueKind(columnValues(aoa, hr, h.col, 200)) }; });
+    if (!cands.length) return;
+    function free(f) { return out.map[f] == null; }
+    function take(c, f, why) {
+      out.map[f] = c.col; c.done = true;
+      out.notes = out.notes || [];
+      out.notes.push('「' + c.label + '」 열(' + colName(c.col) + ')을 ' + FIELD_BY_ID[f].label + '(으)로 읽었습니다 — ' + why + '.');
+    }
+    cands.forEach(function (c) { if (c.kind && free(c.kind)) take(c, c.kind, c.kind === 'spec' ? '아래 값이 규격 모양(STS304 0.8t 등)' : '아래 값이 회사 이름 모양'); });
+    cands.forEach(function (c) { if (!c.done && !c.kind && c.hint === 'maker' && free('maker')) take(c, 'maker', '이름이 메이커 쪽'); });
+    var rest = cands.filter(function (c) { return !c.done && !c.kind; });
+    var bothFree = free('maker') && free('spec');
+    rest.forEach(function (c, i) {
+      if (free('maker') && !free('spec')) take(c, 'maker', '소재규격 칸이 따로 있어서');
+      else if (free('spec') && !free('maker')) take(c, 'spec', '소재 메이커 칸이 따로 있어서');
+      else if (bothFree && free('maker') && free('spec')) take(c, rest.length > 1 && i === 0 ? 'maker' : 'spec', rest.length > 1 ? '작업일보 순서(메이커 → 규격)' : '소재 칸이 하나라 규격으로(값으로는 가르지 못함)');
+    });
+    // 값이 반대 모양인데 그쪽 칸이 이미 찼으면 연결하지 않고 알림만
+    cands.forEach(function (c) { if (!c.done) (out.notes = out.notes || []).push('「' + c.label + '」 열(' + colName(c.col) + ')은 소재 메이커 · 소재규격 칸이 이미 있어 연결하지 않았습니다. 이 칸이 맞다면 열 연결에서 골라 주세요.'); });
+  }
+  /* 연결된 메이커 · 규격 칸의 값이 반대 모양인지 — { maker:{col,head,kind,samples}, spec:{…}, swap, warn } */
+  function materialCheckCols(aoa, det) {
+    var out = { maker: null, spec: null, swap: false, warn: '' };
+    ['maker', 'spec'].forEach(function (f) {
+      var c = det.map[f];
+      if (c == null) return;
+      out[f] = { col: c, head: (det.headers && det.headers[c]) || '', kind: valueKind(columnValues(aoa, det.headerRow, c, 200)), samples: columnSamples(aoa, det.headerRow, c, 3) };
+    });
+    return materialVerdict(out);
+  }
+  function materialVerdict(out) {
+    var mk = out.maker && out.maker.kind, sp = out.spec && out.spec.kind;
+    if (mk === 'spec' && sp === 'maker') { out.swap = true; out.warn = '소재 메이커 칸에 규격처럼 보이는 값이 있고, 소재규격 칸에는 회사 이름이 있습니다 — 두 칸이 서로 바뀐 것 같습니다. 열 연결을 확인해 주세요(「두 칸 바꾸기」).'; }
+    else if (mk === 'spec') { out.swap = !!out.spec; out.warn = '소재 메이커 칸에 규격처럼 보이는 값이 있습니다 — 열 연결을 확인해 주세요.'; }
+    else if (sp === 'maker' && mk !== 'maker') { out.swap = !!out.maker; out.warn = '소재규격 칸에 메이커(회사) 이름처럼 보이는 값이 있습니다 — 열 연결을 확인해 주세요.'; }
+    return out;
+  }
+  /* 쌓인 작업 행 점검(② 화면) — 행의 메이커 · 규격 값 모양이 반대인지 */
+  function materialCheck(records) {
+    var mk = [], sp = [];
+    (records || []).forEach(function (r) { if (mk.length < 3000) { mk.push(r.maker); sp.push(r.spec); } });
+    var anyMk = mk.some(function (v) { return str(v) !== ''; }), anySp = sp.some(function (v) { return str(v) !== ''; });
+    return materialVerdict({ maker: anyMk ? { kind: valueKind(mk) } : null, spec: anySp ? { kind: valueKind(sp) } : null, swap: false, warn: '' });
+  }
+  /* 쌓인 작업 행의 메이커 ↔ 규격 맞바꾸기 — 열쇠도 바뀐 값으로(같은 파일을 다시 넣어도 두 번 세지 않게) */
+  function swapMaterial(records) {
+    return (records || []).map(function (r) {
+      var o = {}; Object.keys(r).forEach(function (k) { o[k] = r[k]; });
+      o.maker = r.spec || ''; o.spec = r.maker || '';
+      var n = String(r.key || '').split('#').pop();
+      o.key = baseKey(o) + '#' + (/^\d+$/.test(n) ? n : 1);
+      return o;
+    });
   }
 
   /* ── 4. 행 → 작업 기록 ─────────────────────────────────────── */
@@ -1294,7 +1419,7 @@
 
   /* ── 18. 저장 형식 ─────────────────────────────────────────── */
   function emptyDb() {
-    return { schemaVersion: SCHEMA_VERSION, records: [], files: [], settings: cleanSettings({}), maint: [], stds: cleanStds({}), repairs: [], aliases: {}, mask: true, aiNotes: {}, sample: false };
+    return { schemaVersion: SCHEMA_VERSION, records: [], files: [], settings: cleanSettings({}), maint: [], stds: cleanStds({}), repairs: [], aliases: {}, mask: true, aiNotes: {}, sample: false, colOverrides: {} };
   }
   /* 쌓인 자료가 지금 열 읽기 판으로 가져온 것인지 — { stale, oldRows, oldFiles }
      행마다 pv(열 읽기 판)를 적어 두므로, 같은 파일을 지우지 않고 다시 넣어 옛 행이 남아 있어도(메이커·규격이 바뀐 행은 키가 달라 따로 남음) 알아봅니다. */
@@ -1309,7 +1434,7 @@
   /* 열 연결 기록 — 파일마다 어느 칸을 어느 항목으로 읽었는지(② 화면에 「소재 메이커 ← G열 '메이커'」로 보여 줌) */
   function fileColumns(det) {
     var m = {};
-    Object.keys((det && det.map) || {}).forEach(function (f) { var c = det.map[f]; m[f] = { col: colName(c), head: (det.headers && det.headers[c]) || '' }; });
+    Object.keys((det && det.map) || {}).forEach(function (f) { var c = det.map[f]; m[f] = { col: colName(c), i: c, head: (det.headers && det.headers[c]) || '' }; });
     return m;
   }
   /* 그 항목이 쌓인 파일들에서 어느 칸이었는지 — [{ text: "G열 「메이커」", files: 12 }] (같은 것끼리 묶음), 기록 없는 파일 수 */
@@ -1349,11 +1474,15 @@
     if (o.mask === false) db.mask = false;
     if (o.aiNotes && typeof o.aiNotes === 'object') db.aiNotes = o.aiNotes;
     db.sample = !!o.sample;
+    // 고친 열 연결 — 머리행 모양(headerSignature)마다 기억해 같은 모양 파일을 다시 넣을 때 그대로 씁니다
+    if (o.colOverrides && typeof o.colOverrides === 'object') Object.keys(o.colOverrides).forEach(function (k) {
+      var v = o.colOverrides[k]; if (v && typeof v === 'object') db.colOverrides[k] = v;
+    });
     return db;
   }
 
   return {
-    SCHEMA_VERSION: SCHEMA_VERSION, VERSION: VERSION, PARSER_VERSION: PARSER_VERSION, importStatus: importStatus, fileColumns: fileColumns, columnSources: columnSources, monthsBackStart: monthsBackStart, FIELDS: FIELDS, DEFECT_TYPES: DEFECT_TYPES, DEFAULT_SETTINGS: DEFAULT_SETTINGS, SEASONS: SEASONS, M4: M4, M4_SHORT: M4_SHORT, DIMS: DIMS, MASK_CATS: MASK_CATS,
+    SCHEMA_VERSION: SCHEMA_VERSION, VERSION: VERSION, PARSER_VERSION: PARSER_VERSION, importStatus: importStatus, fileColumns: fileColumns, valueKind: valueKind, materialHint: materialHint, materialCheck: materialCheck, swapMaterial: swapMaterial, columnSamples: columnSamples, columnValues: columnValues, columnSources: columnSources, monthsBackStart: monthsBackStart, FIELDS: FIELDS, DEFECT_TYPES: DEFECT_TYPES, DEFAULT_SETTINGS: DEFAULT_SETTINGS, SEASONS: SEASONS, M4: M4, M4_SHORT: M4_SHORT, DIMS: DIMS, MASK_CATS: MASK_CATS,
     norm: norm, toNum: toNum, toISO: toISO, addDays: addDays, daysBetween: daysBetween, seasonOf: seasonOf, monthOf: monthOf, monthLabel: monthLabel, colName: colName, round: round,
     matchField: matchField, matchType: matchType, detectColumns: detectColumns, parseRows: parseRows, parseSheet: parseSheet, pickSheet: pickSheet, headerSignature: headerSignature,
     mergeRecords: mergeRecords, sortRecords: sortRecords, monthsOf: monthsOf, monthCoverage: monthCoverage, dateRange: dateRange,

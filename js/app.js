@@ -6,7 +6,7 @@
   var L = window.DDLogic, S = window.DDStore, C = window.DDCharts, AIP = window.AIPanel;
   /* 판 맞추기 — 브라우저가 옛 logic.js 와 새 app.js 를 섞어 쓰면(Pages 캐시) 버튼과 결과가 어긋날 수 있어, 섞였으면 계산하지 않고 새로고침을 안내합니다.
      판은 scripts/bump-version.mjs 로 index.html(?v=) · logic.js · sample-data.js 와 함께 올립니다. */
-  var APP_VERSION = '2026-10-27.4';
+  var APP_VERSION = '2026-10-27.5';
   var mixed = [['js/logic.js', L], ['js/sample-data.js', window.DDSample]].filter(function (x) { return !x[1] || x[1].VERSION !== APP_VERSION; });
   if (mixed.length || !S || !C || !AIP) {
     var m0 = document.getElementById('main');
@@ -177,6 +177,9 @@
     var pick = L.pickSheet(sheets) || sheets[0];
     var item = { fileName: name, sheets: sheets, sheet: pick ? pick.name : '', overrides: {} };
     reparse(item);
+    // 같은 머리행 모양의 파일에서 전에 고친 열 연결이 있으면 그대로 씁니다(머리행마다 기억 — db.colOverrides)
+    var saved = db.colOverrides && db.colOverrides[L.headerSignature(item.result.det)];
+    if (saved && Object.keys(saved).length) { item.overrides = JSON.parse(JSON.stringify(saved)); item.savedOverrides = true; reparse(item); }
     return item;
   }
   function reparse(item) {
@@ -230,7 +233,9 @@
       total.added += m.stat.added; total.updated += m.stat.updated;
       // parser·cols: 어느 판으로 · 어느 칸을 읽었는지(다음 판에서 옛 자료를 알아보고, ② 화면에 칸 출처를 보여 줌)
       db.files = db.files.filter(function (f) { return f.name !== it.fileName; });
-      db.files.push({ name: it.fileName, sheet: it.sheet, rows: r.records.length, at: localStamp(), parser: L.PARSER_VERSION, cols: L.fileColumns(r.det) });
+      var sig = L.headerSignature(r.det);
+      db.files.push({ name: it.fileName, sheet: it.sheet, rows: r.records.length, at: localStamp(), parser: L.PARSER_VERSION, cols: L.fileColumns(r.det), sig: sig });
+      if (Object.keys(it.overrides).length && !it.sample) { db.colOverrides = db.colOverrides || {}; db.colOverrides[sig] = JSON.parse(JSON.stringify(it.overrides)); }
       ok++;
     });
     db.sample = !!db.sample && items.every(function (it) { return it.sample; });
@@ -349,25 +354,17 @@
         if (det.map[f.id] === i) o.selected = true;
         sel.appendChild(o);
       });
-      sel.addEventListener('change', function () {
-        var sig = L.headerSignature(it.result.det), n = 0;
-        ui.pending.forEach(function (p) {
-          if (p !== it && L.headerSignature(p.result.det) !== sig) return;
-          p.overrides[f.id] = Number(sel.value); reparse(p); if (p !== it) n++;
-        });
-        if (n) toast('머리행이 같은 파일 ' + n + '개에도 같은 연결을 적용했습니다.');
-        render();
-      });
+      sel.addEventListener('change', function () { var o = {}; o[f.id] = Number(sel.value); setOverrides(it, o); });
       var col = det.map[f.id];
-      var exv = col == null ? '' : ex[col];
-      if (exv instanceof Date) exv = L.toISO(exv);
+      var exs = col == null ? [] : L.columnSamples(it.aoa, det.headerRow, col, 3);
       mapGrid.appendChild(h('div', { class: 'map-row' + (f.req && col == null ? ' missing' : '') },
         h('span', { class: 'col' }, f.label, f.req ? h('span', { class: 'req' }, ' 필수') : null), sel,
-        h('span', { class: 'ex' }, col == null ? '연결 안 됨' : '예: ' + (exv == null || exv === '' ? '(빈칸)' : String(exv)))));
+        h('span', { class: 'ex' }, col == null ? '연결 안 됨' : '예: ' + (exs.length ? exs.join(' · ') : '(빈칸)'))));
     });
+    var mat = det.material || {};
     var rg = L.dateRange(r.records);
     var needs = det.missing.length > 0;
-    return h('details', { class: 'block', open: needs || ui.pending.length === 1 ? true : null }, h('summary', null, it.fileName + (det.missing.length ? ' — 열 연결 필요' : '')),
+    return h('details', { class: 'block', open: needs || mat.warn || ui.pending.length <= 3 ? true : null }, h('summary', null, it.fileName + (det.missing.length ? ' — 열 연결 필요' : mat.warn ? ' — 소재 칸 확인 필요' : '')),
       h('div', { class: 'form-grid' },
         fld('시트', sheetSel, it.sheets.length > 1 ? '작업일보 시트를 자동으로 골랐습니다.' : null),
         h('div', { class: 'field' }, h('span', null, '읽은 결과'),
@@ -375,10 +372,41 @@
             ' · 작업 행 ' + r.records.length + ' · 건너뛴 행 ' + r.skipped + (r.summary ? ' · 합계 줄 ' + r.summary : '')),
           h('small', { class: 'hint' }, '기간: ' + (rg.from ? rg.from + ' ~ ' + rg.to : '없음') +
             ' · 불량 유형 칸: ' + (det.typeCols.map(function (x) { return x.type + '(' + L.colName(x.col) + ')'; }).join(', ') || '없음')))),
-      det.warnings.map(function (w) { return h('p', { class: 'alert warn' }, w); }),
+      materialCard(it),
+      det.warnings.filter(function (w) { return w !== mat.warn; }).map(function (w) { return h('p', { class: 'alert warn' }, w); }),
       r.warnings.length ? h('details', { class: 'warn-list' }, h('summary', null, '행 점검 알림 ' + r.warnings.length + '건'),
         h('ul', null, r.warnings.slice(0, 80).map(function (w) { return h('li', null, w.row + '행: ' + w.msg); }))) : null,
-      h('details', { open: det.missing.length ? true : null }, h('summary', null, '열 연결 보기·고치기 (' + Object.keys(det.map).length + '개 연결됨)'), mapGrid));
+      h('details', { open: det.missing.length || mat.warn ? true : null }, h('summary', null, '열 연결 보기·고치기 (' + Object.keys(det.map).length + '개 연결됨)'), mapGrid));
+  }
+  /* 열 연결 바꾸기 — 이 파일과 머리행이 같은 올려 둔 파일 모두. 원본 칸(시트)을 들고 있으니 바로 다시 읽습니다 */
+  function setOverrides(it, o) {
+    var sig = L.headerSignature(it.result.det), n = 0;
+    ui.pending.forEach(function (p) {
+      if (p !== it && L.headerSignature(p.result.det) !== sig) return;
+      Object.keys(o).forEach(function (k) { p.overrides[k] = o[k]; }); reparse(p); if (p !== it) n++;
+    });
+    if (n) toast('머리행이 같은 파일 ' + n + '개에도 같은 연결을 적용했습니다.');
+    render();
+  }
+  /* 소재 칸 확인 — 어느 엑셀 열이 소재 메이커 · 소재 lot · 소재규격으로 들어가는지, 값 3개씩. 값이 반대 모양이면 「두 칸 바꾸기」 */
+  function materialCard(it) {
+    var det = it.result.det, mat = det.material || {};
+    if (det.headerRow < 0) return null;
+    var rows = ['maker', 'lot', 'spec'].map(function (f) {
+      var c = det.map[f];
+      return [L.FIELDS.filter(function (x) { return x.id === f; })[0].label, c == null ? '연결 안 됨' : L.colName(c) + '열 「' + (det.headers[c] || '') + '」',
+        c == null ? '-' : (L.columnSamples(it.aoa, det.headerRow, c, 3).join(' · ') || '(빈칸)')];
+    });
+    var swapBtn = mat.swap && det.map.maker != null && det.map.spec != null ? h('button', { type: 'button', class: 'btn btn-primary btn-sm', onclick: function () {
+      setOverrides(it, { maker: det.map.spec, spec: det.map.maker });
+    } }, '두 칸 바꾸기 (메이커 ↔ 규격)') : null;
+    return h('div', { class: 'mat-check' + (mat.warn ? ' bad' : ''), 'data-file': it.fileName },
+      h('h4', null, '소재 칸 확인 — 엑셀 열 → 항목'),
+      mat.warn ? h('p', { class: 'alert warn' }, h('strong', null, mat.warn), ' ', swapBtn) : null,
+      table(['항목', '엑셀 열', '예시 값'], rows, { num: [0, 0, 0] }),
+      (det.notes || []).map(function (n) { return h('p', { class: 'note' }, n); }),
+      it.savedOverrides ? h('p', { class: 'note' }, '이 머리행 모양에서 전에 고친 열 연결을 그대로 썼습니다.') : null,
+      h('p', { class: 'note' }, '값이 맞지 않으면 아래 「열 연결 보기·고치기」에서 바로 고칠 수 있습니다(바꾸면 파일을 다시 읽고, 다음에 같은 모양의 파일을 넣을 때도 기억합니다).'));
   }
 
   /* ── ① 불량률 추이 ───────────────────────── */
@@ -466,6 +494,7 @@
           return h('button', { type: 'button', 'aria-pressed': d === ui.dim ? 'true' : 'false', onclick: function () { ui.dim = d; render(); } }, L.DIMS[d].label);
         })),
         sourceNote(ui.dim),
+        storedMaterialAlert(),
         h('div', { class: 'filters', style: 'margin-bottom:12px' }, fld('정렬', sortSel),
           h('p', { class: 'note span-all' }, '전체 ' + L.metricLabel(mt) + '률 ' + pct(g.overall.rate) + ' · 「기대보다 많은 불량」 = 그 묶음의 불량 − 작업수량 × 전체 불량률. 양수가 크면 전체 불량을 끌어올리는 묶음입니다.')),
         same.length ? h('p', { class: 'alert info' }, '이 표는 ' + same.join(' · ') + ' 표와 숫자가 똑같습니다. 이 기간에는 ' + g.label + ' 하나마다 짝이 되는 ' + same.join(' · ') + '도 하나뿐이라(같은 작업 묶음) 이름만 다르게 나옵니다. ' +
@@ -488,13 +517,33 @@
     if (cs.unknown) tail.push('이전 판에서 가져와 칸 기록이 없는 파일 ' + cs.unknown + '개');
     return h('p', { class: 'note col-source' }, h('strong', null, L.DIMS[dim].label + ' ← '), parts.length ? parts.join(' · ') : '칸 기록 없음', tail.length ? ' — ' + tail.join(' · ') : '');
   }
+  /* 쌓인 작업 행의 메이커 · 규격 값 모양이 반대면 ② 에 알림 — 두 칸이 다 차 있으면 「두 칸 바꾸기」(행 값을 맞바꾸고 그 머리행의 열 연결도 기억) */
+  function storedMaterialAlert() {
+    if (db.sample) return null;
+    var mc = L.materialCheck(db.records);
+    if (!mc.warn) return null;
+    return h('div', { class: 'alert warn', id: 'materialAlert' }, h('strong', null, mc.warn), ' ',
+      mc.swap ? h('button', { type: 'button', class: 'btn btn-sm btn-primary', onclick: function () {
+        if (!confirm('쌓인 작업 행 ' + db.records.length + '개의 소재 메이커와 소재규격 값을 서로 바꿀까요? 같은 모양의 파일을 다음에 넣을 때도 바꾼 연결로 읽습니다.')) return;
+        db.records = L.swapMaterial(db.records);
+        db.colOverrides = db.colOverrides || {};
+        (db.files || []).forEach(function (f) {
+          if (!f.cols) return;
+          var m = f.cols.maker, s2 = f.cols.spec;
+          f.cols.maker = s2; f.cols.spec = m;
+          if (!f.cols.maker) delete f.cols.maker; if (!f.cols.spec) delete f.cols.spec;
+          if (f.sig && m && s2 && m.i != null && s2.i != null) db.colOverrides[f.sig] = Object.assign({}, db.colOverrides[f.sig], { maker: s2.i, spec: m.i });
+        });
+        save(); toast('소재 메이커와 소재규격을 바꿨습니다.'); render();
+      } }, '두 칸 바꾸기') : h('a', { class: 'btn btn-sm', href: '#/import?reimport' }, '다시 가져오기 안내'));
+  }
   function staleBanner() {
     var st = L.importStatus(db);
     if (!st.stale) return null;
     return h('section', { class: 'alert warn stale-import no-print', id: 'staleImport' },
       h('strong', null, '이전 판에서 가져온 자료입니다 — 작업일보를 다시 가져와 주세요. '),
       db.sample ? '쌓인 것은 예전 판의 샘플입니다(소재 로트 · 3차 항목이 없음). ' :
-        '3차(2026-10-27)에서 두 줄 머리(윗줄 「소재」 아래 「메이커」「규격」)를 읽는 방법을 고쳤는데, 그 전에 가져온 작업 행 ' + N(st.oldRows) + '개' + (st.oldFiles.length ? '(파일 ' + st.oldFiles.length + '개)' : '') + '는 소재 메이커 · 소재규격 값이 서로 바뀌어 들어가 있을 수 있습니다. 이미 쌓인 행은 원본 칸이 남아 있지 않아 다시 읽을 수 없습니다. ',
+        '2026-10-27 에 소재 칸 머리(두 줄 머리 · 「소재 | 규격」처럼 「소재」 만 적힌 칸)를 읽는 방법을 고쳤는데, 그 전에 가져온 작업 행 ' + N(st.oldRows) + '개' + (st.oldFiles.length ? '(파일 ' + st.oldFiles.length + '개)' : '') + '는 소재 메이커 · 소재규격 값이 서로 바뀌어 들어가 있을 수 있습니다. 이미 쌓인 행은 원본 칸이 남아 있지 않아 다시 읽을 수 없습니다. ',
       db.sample ? h('button', { type: 'button', class: 'btn btn-sm', onclick: loadSample }, '샘플 다시 불러오기')
         : h('a', { class: 'btn btn-sm', href: '#/import?reimport' }, '다시 가져오기 안내'));
   }
