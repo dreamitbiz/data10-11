@@ -13,6 +13,12 @@
   'use strict';
 
   var SCHEMA_VERSION = 1;
+  /* 판(版) — index.html 의 ?v= · app.js 의 APP_VERSION · sample-data.js 와 같아야 합니다(scripts/bump-version.mjs 로 함께 올림).
+     브라우저가 옛 파일과 새 파일을 섞어 쓰면(GitHub Pages 캐시 10분) 버튼과 결과가 어긋날 수 있어, app.js 가 시작할 때 맞춰 봅니다. */
+  var VERSION = '2026-10-27.4';
+  /* 열 읽기 판 — 가져온 파일마다 db.files[].parser 에 적습니다. 2 = 3차(두 줄 머리 「소재 ― 메이커·규격」 수정 · 소재 lot).
+     이보다 낮거나 없는 파일로 쌓인 작업 행은 메이커·규격이 뒤바뀌어 있을 수 있어 다시 가져오라고 알립니다(기록에는 원본 칸이 없어 다시 읽을 수 없음). */
+  var PARSER_VERSION = 2;
 
   /* ── 1. 열 이름 ────────────────────────────────────────────────
      제출 글의 작업일보 항목: 작업일자 · 작업자 · Hydro press main 압력 · 쿠션 압력 · 금형 · 작업모델 · 소재 메이커 · 소재규격 · 작업수량 · 불량수량.
@@ -350,6 +356,7 @@
     opts = opts || {};
     var det = detectColumns(aoa, opts.overrides);
     var res = parseRows(aoa, det, opts);
+    res.records.forEach(function (r) { r.pv = PARSER_VERSION; });   // 어느 열 읽기 판으로 읽은 행인지(importStatus)
     if (res.blankDefect) det.warnings.push('불량수량이 빈 행 ' + res.blankDefect + '개는 불량 0 으로 셉니다.');
     return { det: det, records: res.records, warnings: res.warnings, skipped: res.skipped, summary: res.summary };
   }
@@ -1289,6 +1296,42 @@
   function emptyDb() {
     return { schemaVersion: SCHEMA_VERSION, records: [], files: [], settings: cleanSettings({}), maint: [], stds: cleanStds({}), repairs: [], aliases: {}, mask: true, aiNotes: {}, sample: false };
   }
+  /* 쌓인 자료가 지금 열 읽기 판으로 가져온 것인지 — { stale, oldRows, oldFiles }
+     행마다 pv(열 읽기 판)를 적어 두므로, 같은 파일을 지우지 않고 다시 넣어 옛 행이 남아 있어도(메이커·규격이 바뀐 행은 키가 달라 따로 남음) 알아봅니다. */
+  function importStatus(db) {
+    var out = { stale: false, oldRows: 0, oldFiles: [] };
+    if (!db || !db.records || !db.records.length) return out;
+    db.records.forEach(function (r) { if (!(Number(r.pv) >= PARSER_VERSION)) out.oldRows++; });
+    (db.files || []).forEach(function (f) { if (!(Number(f.parser) >= PARSER_VERSION)) out.oldFiles.push(f.name || '(이름 없음)'); });
+    out.stale = out.oldRows > 0;
+    return out;
+  }
+  /* 열 연결 기록 — 파일마다 어느 칸을 어느 항목으로 읽었는지(② 화면에 「소재 메이커 ← G열 '메이커'」로 보여 줌) */
+  function fileColumns(det) {
+    var m = {};
+    Object.keys((det && det.map) || {}).forEach(function (f) { var c = det.map[f]; m[f] = { col: colName(c), head: (det.headers && det.headers[c]) || '' }; });
+    return m;
+  }
+  /* 그 항목이 쌓인 파일들에서 어느 칸이었는지 — [{ text: "G열 「메이커」", files: 12 }] (같은 것끼리 묶음), 기록 없는 파일 수 */
+  function columnSources(files, field) {
+    var by = {}, order = [], unknown = 0, none = 0;
+    (files || []).forEach(function (f) {
+      if (!f.cols) { unknown++; return; }
+      var c = f.cols[field];
+      if (!c) { none++; return; }
+      var t = c.col + '열 「' + c.head + '」';
+      if (!by[t]) { by[t] = 0; order.push(t); }
+      by[t]++;
+    });
+    return { list: order.map(function (t) { return { text: t, files: by[t] }; }), unknown: unknown, none: none };
+  }
+  /* 「최근 N개월」 시작일 — 끝 날짜가 든 달을 포함해 N개 달의 첫날 (2026-09-30, 3 → 2026-07-01).
+     예전에는 N × 30.4일을 빼서 07-02 · 04-02 처럼 하루씩 어긋났습니다. */
+  function monthsBackStart(to, n) {
+    var y = +to.slice(0, 4), m = +to.slice(5, 7) - (n - 1);
+    while (m < 1) { m += 12; y--; }
+    return y + '-' + pad(m) + '-01';
+  }
   function restoreDb(o) {
     var db = emptyDb();
     if (!o || typeof o !== 'object') return db;
@@ -1310,7 +1353,7 @@
   }
 
   return {
-    SCHEMA_VERSION: SCHEMA_VERSION, FIELDS: FIELDS, DEFECT_TYPES: DEFECT_TYPES, DEFAULT_SETTINGS: DEFAULT_SETTINGS, SEASONS: SEASONS, M4: M4, M4_SHORT: M4_SHORT, DIMS: DIMS, MASK_CATS: MASK_CATS,
+    SCHEMA_VERSION: SCHEMA_VERSION, VERSION: VERSION, PARSER_VERSION: PARSER_VERSION, importStatus: importStatus, fileColumns: fileColumns, columnSources: columnSources, monthsBackStart: monthsBackStart, FIELDS: FIELDS, DEFECT_TYPES: DEFECT_TYPES, DEFAULT_SETTINGS: DEFAULT_SETTINGS, SEASONS: SEASONS, M4: M4, M4_SHORT: M4_SHORT, DIMS: DIMS, MASK_CATS: MASK_CATS,
     norm: norm, toNum: toNum, toISO: toISO, addDays: addDays, daysBetween: daysBetween, seasonOf: seasonOf, monthOf: monthOf, monthLabel: monthLabel, colName: colName, round: round,
     matchField: matchField, matchType: matchType, detectColumns: detectColumns, parseRows: parseRows, parseSheet: parseSheet, pickSheet: pickSheet, headerSignature: headerSignature,
     mergeRecords: mergeRecords, sortRecords: sortRecords, monthsOf: monthsOf, monthCoverage: monthCoverage, dateRange: dateRange,

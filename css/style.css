@@ -309,3 +309,8 @@ table.list.cross td.low { background: #eaf5ef; }
 .tile .v.over { color: #9a2a12; }
 .tile .v.ok { color: var(--ok); }
 svg.chart.hbar .tick { font-size: 15px; }
+
+/* 버튼·결과 불일치 점검(2026-10-27) — 지금 기간과 같은 빠른 기간 단추는 눌린 모양 · 탭의 칸 출처 · 옛 판 자료 알림 */
+.quick-period .btn[aria-pressed="true"] { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
+.col-source { margin: 0 0 10px; }
+.stale-import { margin-bottom: 14px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }

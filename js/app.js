@@ -4,6 +4,20 @@
 (function () {
   'use strict';
   var L = window.DDLogic, S = window.DDStore, C = window.DDCharts, AIP = window.AIPanel;
+  /* 판 맞추기 — 브라우저가 옛 logic.js 와 새 app.js 를 섞어 쓰면(Pages 캐시) 버튼과 결과가 어긋날 수 있어, 섞였으면 계산하지 않고 새로고침을 안내합니다.
+     판은 scripts/bump-version.mjs 로 index.html(?v=) · logic.js · sample-data.js 와 함께 올립니다. */
+  var APP_VERSION = '2026-10-27.4';
+  var mixed = [['js/logic.js', L], ['js/sample-data.js', window.DDSample]].filter(function (x) { return !x[1] || x[1].VERSION !== APP_VERSION; });
+  if (mixed.length || !S || !C || !AIP) {
+    var m0 = document.getElementById('main');
+    m0.innerHTML = '';
+    var box = document.createElement('section'); box.className = 'card'; box.id = 'versionMismatch';
+    box.innerHTML = '<h1>새 판이 나왔습니다 — 새로고침(Ctrl+F5)해 주세요</h1><p class="alert warn">이 브라우저가 옛 파일과 새 파일을 섞어 불러왔습니다(' +
+      mixed.map(function (x) { return x[0] + ' ' + (x[1] && x[1].VERSION ? x[1].VERSION : '옛 판'); }).join(', ') + ' · 화면 ' + APP_VERSION + '). 이대로 계산하면 버튼과 결과가 어긋날 수 있어 멈췄습니다.</p>' +
+      '<p>Windows 는 <b>Ctrl+F5</b>, Mac 은 <b>Cmd+Shift+R</b> 을 한 번 눌러 주세요. 쌓아 둔 자료는 지워지지 않습니다.</p>';
+    m0.appendChild(box);
+    return;
+  }
   var db = S.loadDb();
   var ui = { from: '', to: '', metric: 'all', month: '', dim: 'die', sort: 'excess', pending: [], errors: [], progress: '' };
   var main = document.getElementById('main');
@@ -64,6 +78,9 @@
     });
     return i;
   }
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  /* 이 PC 시각(예전에는 toISOString 이라 한국 시각보다 9시간 이른 UTC 가 「가져온 때」에 찍혔습니다) */
+  function localStamp(dateOnly) { var d = new Date(); var s = d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); return dateOnly ? s : s + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()); }
   function copyText(t) {
     function fallback() { var ta = h('textarea'); ta.value = t; document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); toast('복사했습니다.'); } catch (e) { toast('복사하지 못했습니다. 직접 선택해 복사해 주세요.', true); } ta.remove(); }
     if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(t).then(function () { toast('복사했습니다.'); }, fallback); else fallback();
@@ -119,15 +136,18 @@
     var m = h('select', { 'aria-label': '보는 불량' });
     ['all'].concat(ctx.types).forEach(function (k) { var o = h('option', { value: k }, L.metricLabel(k)); if (k === metric(ctx)) o.selected = true; m.appendChild(o); });
     m.addEventListener('change', function () { ui.metric = m.value; render(); });
+    // 「최근 N개월」 = 끝 날짜가 든 달까지 N개 달(달 첫날부터). 지금 기간과 같은 단추는 눌린 모양으로 보여 줍니다.
+    function quickFrom(months) { var f0 = months ? L.monthsBackStart(r.to, months) : r.from; return f0 < r.from ? r.from : f0; }
     function quick(label, months) {
-      return h('button', { type: 'button', class: 'btn btn-sm', onclick: function () {
-        ui.to = r.to; ui.from = months ? L.addDays(r.to, -Math.round(months * 30.4) + 1) : r.from; render();
+      var on = p.to === r.to && p.from === quickFrom(months);
+      return h('button', { type: 'button', class: 'btn btn-sm', 'aria-pressed': on ? 'true' : 'false', onclick: function () {
+        ui.to = r.to; ui.from = quickFrom(months); render();
       } }, label);
     }
     return h('section', { class: 'card filters no-print' },
       fld('시작일', f), fld('종료일', t),
       fld('보는 불량', m, ctx.types.length ? '유형 칸(' + ctx.types.join('·') + ')이 있어 유형별로도 볼 수 있습니다.' : '불량 유형 칸이 없어 전체 불량만 봅니다.'),
-      h('div', { class: 'btn-row span-all' }, quick('전체 기간', 0), quick('최근 6개월', 6), quick('최근 3개월', 3), extra || null));
+      h('div', { class: 'btn-row span-all quick-period', role: 'group', 'aria-label': '기간 빠르게 고르기' }, quick('전체 기간', 0), quick('최근 6개월', 6), quick('최근 3개월', 3), extra || null));
   }
   function barColors(rows, overall, S0) {
     return rows.map(function (r) { return r.small ? 'var(--series-plan)' : (r.lift != null && r.lift >= S0.minLift ? 'var(--series-2)' : 'var(--series-1)'); });
@@ -208,7 +228,9 @@
       var m = L.mergeRecords(db.records, r.records);
       db.records = m.records;
       total.added += m.stat.added; total.updated += m.stat.updated;
-      db.files.push({ name: it.fileName, sheet: it.sheet, rows: r.records.length, at: new Date().toISOString().slice(0, 16).replace('T', ' ') });
+      // parser·cols: 어느 판으로 · 어느 칸을 읽었는지(다음 판에서 옛 자료를 알아보고, ② 화면에 칸 출처를 보여 줌)
+      db.files = db.files.filter(function (f) { return f.name !== it.fileName; });
+      db.files.push({ name: it.fileName, sheet: it.sheet, rows: r.records.length, at: localStamp(), parser: L.PARSER_VERSION, cols: L.fileColumns(r.det) });
       ok++;
     });
     db.sample = !!db.sample && items.every(function (it) { return it.sample; });
@@ -251,7 +273,16 @@
     drop.addEventListener('dragleave', function () { drop.classList.remove('over'); });
     drop.addEventListener('drop', function (e) { e.preventDefault(); drop.classList.remove('over'); handleFiles(e.dataTransfer.files); });
 
-    var out = [pageHead('데이터', '작업일보 가져오기', 'Deep drawing 공정 작업일보 엑셀을 그대로 넣어 주세요. 제목 줄 아래의 머리행(작업일자·작업자·Main 압력·쿠션 압력·금형·작업모델·소재 메이커·소재규격·작업수량·불량수량)을 알아서 찾습니다.'),
+    var reimport = L.importStatus(db).stale && !db.sample ? h('section', { class: 'card', id: 'reimportGuide' }, h('h2', null, '다시 가져오기 (이전 판 자료)'),
+      h('ol', { class: 'steps' },
+        h('li', null, '먼저 설정 화면에서 「JSON 백업 내려받기」로 지금 상태를 받아 두면 안전합니다(금형 보수 · 작업표준 · 수선 이력은 지우지 않습니다).'),
+        h('li', null, '아래 「작업일보만 지우기」를 누릅니다.'),
+        h('li', null, '「작업일보 엑셀 고르기」로 같은 작업일보 파일들을 다시 넣고, 열 연결에서 소재 메이커 · 소재 lot · 소재규격이 맞는 칸인지 확인한 뒤 반영합니다.')),
+      h('div', { class: 'btn-row' }, h('button', { type: 'button', class: 'btn btn-danger', onclick: function () {
+        if (!confirm('쌓인 작업일보 행과 가져온 파일 목록만 지울까요? (설정 · 금형 보수 · 작업표준 · 수선 이력 · AI 연결은 그대로 둡니다)')) return;
+        db.records = []; db.files = []; db.aiNotes = {}; ui.from = ''; ui.to = ''; save(); toast('작업일보를 지웠습니다. 파일을 다시 넣어 주세요.'); render();
+      } }, '작업일보만 지우기'))) : null;
+    var out = [reimport, pageHead('데이터', '작업일보 가져오기', 'Deep drawing 공정 작업일보 엑셀을 그대로 넣어 주세요. 제목 줄 아래의 머리행(작업일자·작업자·Main 압력·쿠션 압력·금형·작업모델·소재 메이커·소재규격·작업수량·불량수량)을 알아서 찾습니다.'),
       h('section', { class: 'card' }, h('h2', null, '1. 파일 넣기'), drop,
         h('div', { class: 'btn-row' },
           h('button', { type: 'button', class: 'btn', onclick: function () { if (!db.records.length || confirm('지금 데이터를 지우고 가상 샘플 12개월을 불러올까요?')) loadSample(); } }, '샘플 12개월로 시작'),
@@ -434,6 +465,7 @@
         h('div', { class: 'tabs', role: 'group', 'aria-label': '묶을 기준' }, dims.map(function (d) {
           return h('button', { type: 'button', 'aria-pressed': d === ui.dim ? 'true' : 'false', onclick: function () { ui.dim = d; render(); } }, L.DIMS[d].label);
         })),
+        sourceNote(ui.dim),
         h('div', { class: 'filters', style: 'margin-bottom:12px' }, fld('정렬', sortSel),
           h('p', { class: 'note span-all' }, '전체 ' + L.metricLabel(mt) + '률 ' + pct(g.overall.rate) + ' · 「기대보다 많은 불량」 = 그 묶음의 불량 − 작업수량 × 전체 불량률. 양수가 크면 전체 불량을 끌어올리는 묶음입니다.')),
         same.length ? h('p', { class: 'alert info' }, '이 표는 ' + same.join(' · ') + ' 표와 숫자가 똑같습니다. 이 기간에는 ' + g.label + ' 하나마다 짝이 되는 ' + same.join(' · ') + '도 하나뿐이라(같은 작업 묶음) 이름만 다르게 나옵니다. ' +
@@ -446,6 +478,25 @@
           h('li', null, '막대 색: 주황 = 전체의 ' + ctx.S.minLift + '배 이상, 파랑 = 그 밖, 회색 = 표본 적음. 초록 점선 = 목표, 회색 점선 = 이 기간 전체.'),
           missing.length ? h('li', null, '작업일보에 없는 칸: ' + missing.join(', ') + ' (있다면 가져오기의 열 연결에서 골라 주세요)') : null)),
       cross];
+  }
+  /* 지금 탭이 작업일보의 어느 칸에서 왔는지 — 「소재 메이커 ← G열 「메이커」 (파일 12개)」. 탭과 칸이 어긋나면 여기서 바로 보입니다 */
+  function sourceNote(dim) {
+    var cs = L.columnSources(db.files, dim);
+    var parts = cs.list.map(function (x) { return x.text + (db.files.length > 1 ? ' (파일 ' + x.files + '개)' : ''); });
+    var tail = [];
+    if (cs.none) tail.push('이 칸이 없는 파일 ' + cs.none + '개');
+    if (cs.unknown) tail.push('이전 판에서 가져와 칸 기록이 없는 파일 ' + cs.unknown + '개');
+    return h('p', { class: 'note col-source' }, h('strong', null, L.DIMS[dim].label + ' ← '), parts.length ? parts.join(' · ') : '칸 기록 없음', tail.length ? ' — ' + tail.join(' · ') : '');
+  }
+  function staleBanner() {
+    var st = L.importStatus(db);
+    if (!st.stale) return null;
+    return h('section', { class: 'alert warn stale-import no-print', id: 'staleImport' },
+      h('strong', null, '이전 판에서 가져온 자료입니다 — 작업일보를 다시 가져와 주세요. '),
+      db.sample ? '쌓인 것은 예전 판의 샘플입니다(소재 로트 · 3차 항목이 없음). ' :
+        '3차(2026-10-27)에서 두 줄 머리(윗줄 「소재」 아래 「메이커」「규격」)를 읽는 방법을 고쳤는데, 그 전에 가져온 작업 행 ' + N(st.oldRows) + '개' + (st.oldFiles.length ? '(파일 ' + st.oldFiles.length + '개)' : '') + '는 소재 메이커 · 소재규격 값이 서로 바뀌어 들어가 있을 수 있습니다. 이미 쌓인 행은 원본 칸이 남아 있지 않아 다시 읽을 수 없습니다. ',
+      db.sample ? h('button', { type: 'button', class: 'btn btn-sm', onclick: loadSample }, '샘플 다시 불러오기')
+        : h('a', { class: 'btn btn-sm', href: '#/import?reimport' }, '다시 가져오기 안내'));
   }
   function crossCard(ctx, a, b, mt, title) {
     var ct = L.crossTab(ctx, a, b, mt), o = ct.overall;
@@ -957,7 +1008,7 @@
       h('section', { class: 'card' }, h('h2', null, '백업'),
         h('p', { class: 'note' }, '쌓인 작업일보는 이 브라우저에만 있습니다. 다른 PC 로 옮기거나 브라우저 정리 전에 JSON 으로 받아 두세요. (파일에는 작업자 칸도 들어 있으니 보관에 주의해 주세요)'),
         h('div', { class: 'btn-row' },
-          h('button', { type: 'button', class: 'btn', onclick: function () { download('불량률분석_백업_' + new Date().toISOString().slice(0, 10) + '.json', new Blob([JSON.stringify(db)], { type: 'application/json' })); } }, 'JSON 백업 내려받기'),
+          h('button', { type: 'button', class: 'btn', onclick: function () { download('불량률분석_백업_' + localStamp(true) + '.json', new Blob([JSON.stringify(db)], { type: 'application/json' })); } }, 'JSON 백업 내려받기'),
           h('label', { class: 'btn' }, backup, 'JSON 백업 불러오기')))
     ];
   }
@@ -986,8 +1037,11 @@
     b.hidden = !db.sample;
     b.textContent = '지금 보시는 것은 가상 샘플 12개월입니다(가짜 금형 DIE-…, 모델 SMP-…, 소재사A~C, 작업자A~E). 금형 DIE-B01 마모, 겨울 소재사B Crack, 쿠션 압력 65 이상 Crack 증가, 소재 로트 A-2607 Crack, 5월 쿠션 압력 저하(주름)·8월 Main 압력 저하를 일부러 심어 두었고, 압력 정상 범위·모델별 압력 작업표준·금형 보수·설비 수선 이력도 가상 값입니다. 실제 파일을 넣기 전에 「모든 데이터 지우기」를 해 주세요.';
     main.innerHTML = '';
+    add(main, staleBanner());
     add(main, p.fn());
     document.title = p.t + ' — Deep drawing 불량률 분석';
+    var ft = document.querySelector('.site-footer');
+    if (ft && !ft.querySelector('.ver')) ft.appendChild(h('span', { class: 'ver' }, ' · 판 ' + APP_VERSION));
     save();
   }
   window.addEventListener('hashchange', function () { render(); main.focus(); window.scrollTo(0, 0); });

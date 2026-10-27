@@ -461,6 +461,64 @@ test('저장 형식 — 되살리기, 잘못된 행·별칭 버림, 가리기 �
   assert.equal(db.mask, true); assert.equal(L.restoreDb({ mask: false }).mask, false);
 });
 
+console.log('버튼·결과 불일치 점검 (2026-10-27)');
+test('「최근 N개월」 시작 = 끝 날짜가 든 달까지 N개 달의 첫날 (전에는 07-02 · 04-02)', () => {
+  assert.equal(L.monthsBackStart('2026-09-30', 3), '2026-07-01');
+  assert.equal(L.monthsBackStart('2026-09-30', 6), '2026-04-01');
+  assert.equal(L.monthsBackStart('2026-09-30', 1), '2026-09-01');
+  assert.equal(L.monthsBackStart('2026-02-15', 6), '2025-09-01', '해 넘김');
+  assert.equal(L.monthsBackStart('2026-03-31', 12), '2025-04-01');
+  // 샘플: 최근 3개월 = 7·8·9월 세 달이 통째로
+  const ctx = L.buildContext(Sample.build().rows, { from: L.monthsBackStart('2026-09-30', 3), to: '2026-09-30' });
+  assert.deepEqual(L.trend(ctx, 'month').map(m => m.key), ['2026-07', '2026-08', '2026-09']);
+  assert.equal(L.trend(ctx, 'day', 'all', '2026-07')[0].key.slice(0, 7), '2026-07');
+  const july1 = Sample.build().rows.filter(r => r.date === '2026-07-01').length;
+  if (july1) assert.ok(ctx.recs.some(r => r.date === '2026-07-01'), '7월 1일 작업이 빠지지 않음');
+});
+// 1단계 판(열 읽기 판 기록 없음)으로 가져와 저장된 모양 — 두 줄 머리 결함으로 메이커 값이 규격 칸에 들어간 행
+const OLD_PAYLOAD = { schemaVersion: 1, records: [
+  { date: '2026-01-05', die: 'D-1', model: 'M-1', maker: '', spec: '소재사A', qty: 1000, defect: 20, types: {}, key: 'a#1' },
+  { date: '2026-01-05', die: 'D-2', model: 'M-2', maker: '', spec: '소재사B', qty: 500, defect: 5, types: {}, key: 'b#1' }],
+  files: [{ name: '작업일보_2026-01.xlsx', sheet: '작업일보', rows: 2, at: '2026-10-20 12:00' }] };
+const TWO_ROW = [
+  ['■ 작업일보'],
+  ['작업일자', '작업자', '압력', null, '금형', '작업모델', '소재', null, '소재 lot', '작업수량', '불량수량'],
+  [null, null, 'Main', '쿠션', null, null, '메이커', '규격', null, null, null],
+  ['2026-01-05', '작업자A', 200, 50, 'D-1', 'M-1', '소재사A', 'STS304 0.8t', 'A-2601', 1000, 20],
+  ['2026-01-05', '작업자B', 210, 52, 'D-2', 'M-2', '소재사B', 'STS430 1.0t', 'B-2601', 500, 5]
+];
+test('옛 판에서 가져와 저장된 자료 → importStatus.stale (다시 가져오기 알림), 지금 판으로 읽은 자료는 아님', () => {
+  const old = L.restoreDb(JSON.parse(JSON.stringify(OLD_PAYLOAD)));
+  const st = L.importStatus(old);
+  assert.equal(st.stale, true); assert.equal(st.oldRows, 2); assert.deepEqual(st.oldFiles, ['작업일보_2026-01.xlsx']);
+  const p = L.parseSheet(TWO_ROW);
+  assert.ok(p.records.every(r => r.pv === L.PARSER_VERSION), '읽은 행마다 열 읽기 판');
+  const fresh = L.restoreDb(JSON.parse(JSON.stringify({ records: p.records, files: [{ name: 'x.xlsx', parser: L.PARSER_VERSION, cols: L.fileColumns(p.det) }] })));
+  assert.equal(L.importStatus(fresh).stale, false, '저장 → 되살리기 뒤에도 판 기록 유지');
+  // 지우지 않고 같은 파일을 다시 넣으면 메이커·규격이 바뀐 옛 행은 키가 달라 남음 → 여전히 알림
+  const mixed = L.restoreDb(JSON.parse(JSON.stringify(OLD_PAYLOAD)));
+  mixed.records = L.mergeRecords(mixed.records, p.records).records;
+  mixed.files = [{ name: '작업일보_2026-01.xlsx', parser: L.PARSER_VERSION, cols: L.fileColumns(p.det) }];
+  assert.equal(L.importStatus(mixed).stale, true); assert.equal(L.importStatus(mixed).oldRows, 2);
+  assert.equal(L.importStatus(L.emptyDb()).stale, false);
+});
+test('탭의 칸 출처 — 두 줄 머리 「소재」 아래 메이커·규격 + 「소재 lot」: 메이커 ← G열, 규격 ← H열, 로트 ← I열', () => {
+  const p = L.parseSheet(TWO_ROW);
+  assert.deepEqual(p.records.map(r => [r.maker, r.spec, r.lot]), [['소재사A', 'STS304 0.8t', 'A-2601'], ['소재사B', 'STS430 1.0t', 'B-2601']]);
+  const files = [{ name: 'a', cols: L.fileColumns(p.det) }, { name: 'b', cols: L.fileColumns(p.det) }, { name: 'old' }];
+  const mk = L.columnSources(files, 'maker'), sp = L.columnSources(files, 'spec'), lt = L.columnSources(files, 'lot');
+  assert.deepEqual(mk.list, [{ text: 'G열 「소재 메이커」', files: 2 }]); assert.equal(mk.unknown, 1);
+  assert.deepEqual(sp.list, [{ text: 'H열 「소재 규격」', files: 2 }]);
+  assert.deepEqual(lt.list, [{ text: 'I열 「소재 lot」', files: 2 }]);
+  assert.equal(L.columnSources(files, 'worker').list[0].text, 'B열 「작업자」');
+});
+const { versions } = await import('../scripts/bump-version.mjs');
+test('판 맞추기 — index.html ?v= · logic.js · app.js · sample-data.js 가 같은 판 (scripts/bump-version.mjs)', () => {
+  const v = versions();
+  assert.equal(v.logic, L.VERSION); assert.equal(v.sample, Sample.VERSION);
+  assert.equal(v.app, L.VERSION, 'app.js APP_VERSION'); assert.ok(v.html.length >= 9 && v.html.every(x => x === L.VERSION), 'index.html 의 모든 js·css 에 ?v=' + L.VERSION);
+});
+
 console.log('AI 연결 설정 (선택 기능)');
 test('주소 정리·점검·요청 — 키는 넣을 때만 머리글, https 페이지에서 http 주소 막음', () => {
   assert.equal(E.normalizeBaseUrl('https://x.example/v1/chat/completions/'), 'https://x.example/v1');
