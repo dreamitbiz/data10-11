@@ -8,6 +8,13 @@
        ② 소재사B — 겨울(12~2월)에만 Crack 이 크게 는다.
        ③ 쿠션 압력이 높게(65 bar 이상) 세팅된 날 — Crack 이 는다.
      Main 압력은 불량과 관계없게 만들었습니다(아무것도 안 걸려야 맞는 「대조군」).
+   · 3차(2026-10-27, 기획서 11장)에 더한 것:
+       - 「소재 lot」 칸 — 소재 메이커와 소재규격 사이. 메이커마다 달마다 새 로트(예: A-2607). 소재사A 의 2026년 7월 로트(A-2607)만 Crack 이 늘게 심었습니다.
+       - 모델별 압력 작업표준(STDS) — 모델마다 Main·쿠션 기준과 허용 폭이 다릅니다. 작업일보의 압력 값은 기준 둘레의 「실제 값」으로 지어냈습니다.
+       - 설비(Press) 수선 이력(REPAIRS)과 그에 맞춘 압력 저하 두 번:
+           쿠션 압력 저하 2026-05-11~05-21(쿠션 −12, 주름 증가) → 05-22 쿠션 실린더 씰 교체로 회복
+           Main 압력 저하 2026-08-03~08-07(Main −22, 불량 변화 없음 — Main 은 계속 대조군) → 08-10 유압 펌프 수선으로 회복
+     난수 순서를 1·2차와 같게 두려고 로트·저하는 난수를 더 쓰지 않고 날짜로 정합니다(그래서 다른 행의 값은 그대로입니다).
    브라우저에서는 window.DDSample, node 에서는 require('./sample-data.js'). */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
@@ -36,9 +43,20 @@
     { die: 'DIE-A01', date: '2026-04-03', kind: '보수', note: '정기 점검(가상)' }
   ];
   var MAKERS = [{ name: '소재사A', p: 0.55 }, { name: '소재사B', p: 0.3 }, { name: '소재사C', p: 0.15 }];
+  /* 모델별 압력 작업표준 (가상) — 기준은 금형마다 세팅하는 값, 허용 폭은 ± */
+  var STDS = { by: 'model', rows: DIES.map(function (d) { return { key: d.model, main: d.main, mainTol: 15, cushion: d.cushion, cushionTol: 8 }; }) };
+  /* 설비(Press) 수선 이력 (가상) — 프레스 한 대(작업일보에 설비 칸이 없어 모든 작업에 적용) */
+  var REPAIRS = [
+    { equip: 'Hydro press', date: '2026-01-09', kind: '점검', note: '정기 점검 — 유압유 교환(가상)' },
+    { equip: 'Hydro press', date: '2026-05-22', kind: '부품교체', note: '쿠션 실린더 씰 교체 — 누유(가상)' },
+    { equip: 'Hydro press', date: '2026-08-10', kind: '수선', note: '메인 유압 펌프 수선·릴리프 밸브 조정(가상)' }
+  ];
+  var CUSHION_DROP = { from: '2026-05-11', to: '2026-05-21', by: 12 }, MAIN_DROP = { from: '2026-08-03', to: '2026-08-07', by: 22 };
+  var BAD_LOT = 'A-2607';
+  function lotOf(maker, date) { return maker.slice(-1) + '-' + date.slice(2, 4) + date.slice(5, 7); }
   var WORKERS = ['작업자A', '작업자B', '작업자C', '작업자D', '작업자E'];
-  var HEAD_A = ['작업일자', '작업자', 'Hydro press Main 압력(bar)', '쿠션 압력(bar)', '금형', '작업모델', '소재 메이커', '소재규격', '작업수량', '불량수량', 'Crack', '주름', '기타', '비고'];
-  var HEAD_B = ['일자', '작업자', 'Main 압력', '쿠션압력', '금형번호', '모델', '메이커', '규격', '작업수량', '불량수량', 'Crack', '주름', '기타', '비고'];
+  var HEAD_A = ['작업일자', '작업자', 'Hydro press Main 압력(bar)', '쿠션 압력(bar)', '금형', '작업모델', '소재 메이커', '소재 lot', '소재규격', '작업수량', '불량수량', 'Crack', '주름', '기타', '비고'];
+  var HEAD_B = ['일자', '작업자', 'Main 압력', '쿠션압력', '금형번호', '모델', '메이커', 'LOT No', '규격', '작업수량', '불량수량', 'Crack', '주름', '기타', '비고'];
 
   function rng(seed) { // mulberry32 — 같은 씨앗이면 늘 같은 값
     return function () {
@@ -74,6 +92,10 @@
           var main = Math.round(d.main + gauss() * 6);
           var highCushion = R() < 0.12;
           var cushion = Math.round(highCushion ? 66 + R() * 9 : d.cushion + gauss() * 3.5);
+          var cDrop = date >= CUSHION_DROP.from && date <= CUSHION_DROP.to, mDrop = date >= MAIN_DROP.from && date <= MAIN_DROP.to;
+          if (cDrop) cushion -= CUSHION_DROP.by;
+          if (mDrop) main -= MAIN_DROP.by;
+          var lot = lotOf(maker, date);
           var worker = WORKERS[(di + s + (R() < 0.3 ? 1 : 0)) % WORKERS.length];
           // 불량률 = 바탕 + 심어 둔 패턴 (유형별)
           var pCrack = 0.015, pWr = 0.011, pEtc = 0.006;
@@ -81,12 +103,14 @@
           if (maker === '소재사B') pCrack += season === '겨울' ? 0.045 : 0.003;
           if (maker === '소재사C') pWr += 0.003;
           if (cushion >= 65) pCrack += 0.05;
+          if (lot === BAD_LOT) pCrack += 0.035;   // 소재 로트 하나만 나쁨
+          if (cDrop) pWr += 0.025;                // 쿠션(주름 누름) 압력이 빠지면 주름이 는다
           var w = d.wear * cum[d.die] / 10000 / 100; // 1만 개당 d.wear %p
           pCrack += w * 0.6; pWr += w * 0.4;
           var crack = binom(qty, pCrack), wr = binom(qty, pWr), etc = binom(qty, pEtc);
           var note = '';
           if (MAINT.some(function (m) { return m.die === d.die && m.date === date; }) && s === 0) note = '금형 ' + (MAINT.filter(function (m) { return m.die === d.die && m.date === date; })[0].kind) + ' 후 첫 작업';
-          rows.push({ date: date, worker: worker, main: main, cushion: cushion, die: d.die, model: d.model, maker: maker, spec: d.spec,
+          rows.push({ date: date, worker: worker, main: main, cushion: cushion, die: d.die, model: d.model, maker: maker, lot: lot, spec: d.spec,
             qty: qty, defect: crack + wr + etc, crack: crack, wr: wr, etc: etc, note: note });
           cum[d.die] += qty;
         }
@@ -100,15 +124,15 @@
       var aoa = [['■ Deep drawing 작업일보 — ' + ym.slice(0, 4) + '년 ' + (+ym.slice(5)) + '월 (가상 샘플)'], [], head];
       var tq = 0, td = 0;
       byMonth[ym].forEach(function (r) {
-        aoa.push([r.date, r.worker, r.main, r.cushion, r.die, r.model, r.maker, r.spec, r.qty, r.defect, r.crack, r.wr, r.etc, r.note || null]);
+        aoa.push([r.date, r.worker, r.main, r.cushion, r.die, r.model, r.maker, r.lot, r.spec, r.qty, r.defect, r.crack, r.wr, r.etc, r.note || null]);
         tq += r.qty; td += r.defect;
       });
       aoa.push([]);
-      aoa.push(['합계', null, null, null, null, null, null, null, tq, td, null, null, null, null]);
+      aoa.push(['합계', null, null, null, null, null, null, null, null, tq, td, null, null, null, null]);
       return { fileName: '작업일보_샘플_' + ym + '.xlsx', month: ym, aoa: aoa };
     });
-    return { rows: rows, maint: MAINT.slice(), files: files };
+    return { rows: rows, maint: MAINT.slice(), stds: JSON.parse(JSON.stringify(STDS)), repairs: REPAIRS.slice(), files: files };
   }
 
-  return { build: build, MAINT: MAINT, HEAD_A: HEAD_A, HEAD_B: HEAD_B, START: START, END: END };
+  return { build: build, MAINT: MAINT, STDS: STDS, REPAIRS: REPAIRS, CUSHION_DROP: CUSHION_DROP, MAIN_DROP: MAIN_DROP, BAD_LOT: BAD_LOT, HEAD_A: HEAD_A, HEAD_B: HEAD_B, START: START, END: END };
 });

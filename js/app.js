@@ -47,6 +47,23 @@
     var a = h('a', { href: URL.createObjectURL(blob), download: name });
     document.body.appendChild(a); a.click(); setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 500);
   }
+  /* 엑셀 파일(첫 시트) → 붙여 넣기 글과 같은 줄들 — 이력·작업표준 「엑셀 파일로 넣기」 */
+  function sheetFileInput(onText) {
+    var i = h('input', { type: 'file', accept: '.xlsx,.xlsm,.xls,.csv' });
+    i.addEventListener('change', function () {
+      var f = i.files[0]; if (!f) return;
+      var fr = new FileReader();
+      fr.onload = function () {
+        try {
+          var wb = XLSX.read(new Uint8Array(fr.result), { type: 'array', cellDates: true });
+          onText(L.aoaToText(XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: null })));
+        } catch (e) { toast(f.name + ': 엑셀을 읽지 못했습니다.', true); }
+        i.value = '';
+      };
+      fr.readAsArrayBuffer(f);
+    });
+    return i;
+  }
   function copyText(t) {
     function fallback() { var ta = h('textarea'); ta.value = t; document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); toast('복사했습니다.'); } catch (e) { toast('복사하지 못했습니다. 직접 선택해 복사해 주세요.', true); } ta.remove(); }
     if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(t).then(function () { toast('복사했습니다.'); }, fallback); else fallback();
@@ -91,7 +108,7 @@
   }
   function context() {
     var p = period();
-    return L.buildContext(db.records, { from: p.from, to: p.to, settings: db.settings, maint: db.maint });
+    return L.buildContext(db.records, { from: p.from, to: p.to, settings: db.settings, maint: db.maint, stds: db.stds, repairs: db.repairs });
   }
   function metric(ctx) { return ui.metric !== 'all' && ctx.types.indexOf(ui.metric) < 0 ? 'all' : ui.metric; }
   function scopeCard(ctx, extra) {
@@ -206,6 +223,7 @@
     var b = window.DDSample.build();
     db = L.emptyDb(); db.sample = true;
     db.maint = L.cleanMaint(b.maint);
+    db.stds = L.cleanStds(b.stds); db.repairs = L.cleanRepairs(b.repairs);
     // 정상 범위는 실제 값을 받기 전이라(기획서 10장 ⑤) 샘플에만 가상 값을 넣어 둡니다
     db.settings = L.cleanSettings({ mainMin: 180, mainMax: 250, cushionMin: 40, cushionMax: 60 });
     var items = b.files.map(function (f) {
@@ -383,7 +401,7 @@
   }
 
   /* ── ② 항목별 불량률 표 ─────────────────── */
-  var TABLE_DIMS = ['die', 'maker', 'spec', 'model', 'worker', 'lot'];
+  var TABLE_DIMS = ['die', 'maker', 'lot', 'spec', 'model', 'worker'];   // 소재 칸은 작업일보 순서(메이커 · lot · 규격)대로
   function rowCells(r) {
     return { cls: r.small ? 'small' : null, cells: [r.label, r.rows, r.days, N(r.qty), N(r.cnt), pct(r.rate), r.lift == null ? '-' : L.round(r.lift, 2) + '배',
       r.excess == null ? '-' : (r.excess > 0 ? '+' : '') + N(Math.round(r.excess)), L.pctText(r.share, 1), r.small ? h('span', { class: 'small-mark' }, '표본 적음') : ''] };
@@ -407,6 +425,8 @@
     }));
     sortSel.addEventListener('change', function () { ui.sort = sortSel.value; render(); });
     var missing = TABLE_DIMS.filter(function (d) { return dims.indexOf(d) < 0; }).map(function (d) { return L.DIMS[d].label; });
+    // 두 기준이 1:1 이면(예: 금형마다 소재규격이 하나) 두 표가 이름만 다르고 숫자가 똑같습니다 — 「바뀐 것 같다」로 보이지 않게 알려 줍니다(3차)
+    var same = dims.filter(function (d) { return d !== ui.dim && L.DIMS[d].cat && L.sameGrouping(ctx, ui.dim, d); }).map(function (d) { return L.DIMS[d].label; });
     var cross = null;
     if (dims.indexOf('die') >= 0 && dims.indexOf('maker') >= 0) cross = crossCard(ctx, 'die', 'maker', mt, '금형 × 소재 메이커');
     return [head, scopeCard(ctx),
@@ -416,6 +436,8 @@
         })),
         h('div', { class: 'filters', style: 'margin-bottom:12px' }, fld('정렬', sortSel),
           h('p', { class: 'note span-all' }, '전체 ' + L.metricLabel(mt) + '률 ' + pct(g.overall.rate) + ' · 「기대보다 많은 불량」 = 그 묶음의 불량 − 작업수량 × 전체 불량률. 양수가 크면 전체 불량을 끌어올리는 묶음입니다.')),
+        same.length ? h('p', { class: 'alert info' }, '이 표는 ' + same.join(' · ') + ' 표와 숫자가 똑같습니다. 이 기간에는 ' + g.label + ' 하나마다 짝이 되는 ' + same.join(' · ') + '도 하나뿐이라(같은 작업 묶음) 이름만 다르게 나옵니다. ' +
+          (ui.dim === 'spec' || same.indexOf(L.DIMS.spec.label) >= 0 ? '소재규격이 금형·모델마다 정해져 있으면 규격별 차이와 금형별 차이를 이 표만으로는 가를 수 없습니다. 소재 쪽 차이는 「소재 메이커」「소재 로트」 표에서 봐 주세요.' : '')) : null,
         dimFigure(ctx, g),
         table(ROW_HEAD, g.rows.map(rowCells).concat([{ cls: 'sum total', cells: ['전체', g.overall.rows, g.overall.days, N(g.overall.qty), N(g.overall.cnt), pct(g.overall.rate), '1배', '0', '100%', ''] }]), { num: ROW_NUM }),
         g.missing.rows ? h('p', { class: 'note' }, g.label + ' 칸이 빈 행 ' + g.missing.rows + '개(작업 ' + N(g.missing.qty) + '개)는 이 표에서 빠졌습니다.') : null,
@@ -608,7 +630,7 @@
         return [L.monthLabel(m.key), N(m.qty), N(m.cnt), pct(m.rate), m.overTarget ? '초과' : '목표 안'];
       }), { num: [0, 1, 1, 1, 0] }),
       h('h2', null, '3. 금형 · 소재별 불량률 (작업량 가중)'),
-      ['die', 'maker', 'spec', 'model'].map(dimTable),
+      ['die', 'maker', 'lot', 'spec', 'model'].map(dimTable),
       h('h2', null, '4. 불량이 몰린 조건 (4M · 계절)'),
       an.hot.list.length ? h('ol', null, an.hot.list.map(function (x) {
         var ov = L.overlapText(x);
@@ -622,7 +644,14 @@
       an.dies.filter(function (d) { return d.threshold != null; }).map(function (d) {
         return h('p', null, '참고: ' + d.die + ' 은 과거 보수 후 누적 ' + N(d.threshold) + '개 구간부터 불량률이 보수 직후의 ' + S0.minLift + '배 이상이었습니다. 지금 누적 ' + N(d.cumNow) + '개.');
       }),
-      ai ? [h('h2', null, '6. AI 분석 의견 (검토 후 사용)'), h('div', { class: 'pre' }, ai)] : null);
+      h('h2', null, '6. 압력 작업표준 대비 · 설비(Press) 수선'),
+      an.std.has ? [
+        h('p', null, an.std.label + '별 기준 ± 허용보다 낮은 작업(설비보전·공무팀 전파 대상): Main ' + an.alerts.filter(function (a) { return a.kind === 'main'; }).length + '건 · 쿠션 ' + an.alerts.filter(function (a) { return a.kind === 'cushion'; }).length + '건' + (an.std.zeroShare >= 0.9 ? ' — 압력 칸 값이 거의 모두 기준과 같아, 작업일보에 기준(설정) 값을 적은 것으로 보입니다.' : '')),
+        ['cushionStd', 'mainStd'].map(dimTable)] : h('p', null, '모델(금형)별 압력 작업표준을 넣지 않아 기준 대비를 보지 않았습니다.'),
+      an.repairs.length ? table(['설비', '일자', '구분', '전 ' + S0.windowDays + '일', '후 ' + S0.windowDays + '일', '압력 저하 행 전 → 후', '내용'], an.repairs.map(function (m) {
+        return [m.equip, m.date, m.kind, m.before.rows ? pct(m.before.rate) : '기록 없음', m.after.rows ? pct(m.after.rate) : '기록 없음', m.before.lowRows + ' → ' + m.after.lowRows, m.note];
+      }), { num: [0, 0, 0, 1, 1, 1, 0] }) : h('p', null, '설비 수선 이력이 없습니다.'),
+      ai ? [h('h2', null, '7. AI 분석 의견 (검토 후 사용)'), h('div', { class: 'pre' }, ai)] : null);
   }
   function exportWord(an, paper) {
     var html = '<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word"><head><meta charset="utf-8"><title>불량률 분석 보고</title>' +
@@ -634,7 +663,7 @@
     var wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(text.split('\n').map(function (s) { return [s]; })), '보고서');
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(L.trendToAoa(an.months, '월별 ' + L.metricLabel(an.metric) + '률')), '월별');
-    ['die', 'maker', 'spec', 'model', 'worker', 'season', 'cushion', 'main', 'wear'].forEach(function (d) {
+    ['die', 'maker', 'lot', 'spec', 'model', 'worker', 'season', 'cushion', 'main', 'cushionStd', 'mainStd', 'wear'].forEach(function (d) {
       if (an.dims[d]) XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(L.groupToAoa(an.dims[d])), L.DIMS[d].label.replace(/[\\\/?*\[\]:]/g, '').slice(0, 28));
     });
     var hot = [['순위', '4M', '조건', '작업수량', '불량수량', '불량률(%)', '전체 대비(배)', '기대보다 많은 불량', '겹침']];
@@ -643,8 +672,126 @@
     var mt = [['금형', '일자', '구분', '전 작업수량', '전 불량률(%)', '후 작업수량', '후 불량률(%)', '변화(%p)', '표본']];
     an.maint.forEach(function (m) { mt.push([m.die, m.date, m.kind, m.before.qty, m.before.rate == null ? '' : L.round(m.before.rate * 100, 2), m.after.qty, m.after.rate == null ? '' : L.round(m.after.rate * 100, 2), m.change == null ? '' : L.round(m.change * 100, 2), m.enough ? '' : '표본 적음']); });
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(mt), '보수 전후');
+    if (an.std.has) {
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(L.stdToAoa(an.std)), '압력 기준 대비');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(L.alertsToAoa(an.alerts)), '압력 저하 전파');
+    }
+    if (an.repairs.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(repairAoa(an)), '설비 수선 전후');
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(L.recordsToAoa(ctx.recs, ctx.types)), '행 목록');
     XLSX.writeFile(wb, '불량률_분석보고_' + an.from + '_' + an.to + '.xlsx');
+  }
+
+  /* ── ⑥ 압력 작업표준 · 압력 저하 전파 · 설비 수선 (3차, 기획서 11장) ── */
+  function stdTable(st, p, title) {
+    var list = st[p];
+    if (!list.length) return null;
+    return [h('h3', null, title), table([st.label, '기준', '허용(±)', '행', '실제 평균', '가장 낮음 ~ 높음', '평균 차이(실제 − 기준)', '허용 넘게 낮음', '허용 넘게 높음'], list.map(function (x) {
+      return { cells: [x.key, L.fmtNum(x.std), x.tol ? '±' + L.fmtNum(x.tol) : '0 (비어 있음)', x.n, L.fmtNum(L.round(x.mean, 1)), L.fmtNum(x.min) + ' ~ ' + L.fmtNum(x.max), (x.devMean > 0 ? '+' : '') + L.fmtNum(L.round(x.devMean, 1)),
+        x.low ? x.low + '행 (불량률 ' + pct(x.lowQty ? x.lowCnt / x.lowQty : null) + ')' : '0', x.high || '0'], tdCls: { 7: x.low ? 'over' : '' } };
+    }), { num: [0, 1, 1, 1, 1, 1, 1, 1, 1] })];
+  }
+  function devDistCard(ctx, by, dev, title) {
+    if (!L.dimAvailable(ctx, dev)) return null;
+    var ct = L.crossTab(ctx, by, dev, 'all');
+    return h('div', { class: 'dim-box' }, h('h3', null, title),
+      table([L.DIMS[by].label + ' \\ ' + L.DIMS[dev].label].concat(ct.cols.map(function (c) { return c.label; })), ct.rows.map(function (r) {
+        var cls = {};
+        var cells = [r.label].concat(ct.cols.map(function (c, i) {
+          var x = ct.cell(r.key, c.key);
+          if (!x) return '-';
+          if (+c.key < 0) cls[i + 1] = 'heat-1';
+          return h('span', { title: '작업 ' + N(x.qty) + ' · 불량률 ' + pct(x.rate) }, String(x.rows));
+        }));
+        return { cells: cells, tdCls: cls };
+      }), { num: [0].concat(ct.cols.map(function () { return 1; })), cls: 'cross' }),
+      h('p', { class: 'note' }, '칸 숫자 = 작업 행 수(마우스를 올리면 작업수량·불량률). 0 왼쪽(음수)이 기준보다 낮게 친 작업입니다.'));
+  }
+  function suggestStdsNow() {
+    db.stds = L.suggestStds(db.records, db.stds.by, db.stds); save();
+    toast('작업일보 압력 값의 가운데값으로 ' + db.stds.rows.length + '개 기준 초안을 만들었습니다. 허용 폭(±)은 직접 넣어 주세요.'); render();
+  }
+  function pagePress() {
+    var head = pageHead('⑥', '압력 작업표준 · 설비 수선', '모델(금형)마다 다른 Main·쿠션 압력 기준과 실제 값을 비교하고, 기준보다 떨어진 작업을 설비보전·공무팀 전파 목록으로 만듭니다. 설비(Press) 수선 전후도 비교합니다.',
+      db.records.length ? h('div', { class: 'btn-row no-print' }, h('button', { type: 'button', class: 'btn btn-primary', onclick: function () { exportPress(); } }, '엑셀로 내려받기(기준 대비 · 전파 목록 · 수선 전후)')) : null);
+    if (!db.records.length) return [head, emptyNotice()];
+    var ctx = context(), mt = metric(ctx), an = L.analyze(ctx, mt), st = an.std, S0 = ctx.S;
+    var out = [head, scopeCard(ctx)];
+    var mainLow = an.alerts.filter(function (a) { return a.kind === 'main'; }).length, cuLow = an.alerts.length - mainLow;
+    out.push(h('div', { class: 'tiles' },
+      tile('Main 압력 저하', st.has ? mainLow + '건' : '-', '기준 − 허용보다 낮은 작업'),
+      tile('쿠션 압력 저하', st.has ? cuLow + '건' : '-', '기준 − 허용보다 낮은 작업'),
+      tile('작업표준', db.stds.rows.length + '개', (db.stds.by === 'die' ? '금형' : '작업모델') + '별 기준' + (st.noStd.length ? ' · 기준 없음 ' + st.noStd.length + '개' : '')),
+      tile('설비 수선 이력', db.repairs.length + '건', db.repairs.length ? '수선 전후 비교' : '설정에서 넣어 주세요')));
+    if (!st.has) {
+      out.push(h('section', { class: 'card' }, h('h2', null, '작업표준을 먼저 넣어 주세요'),
+        h('p', { class: 'alert info' }, '모델(또는 금형)마다 Main·쿠션 압력의 기준과 허용 폭(±)을 넣으면, 행마다 「실제 − 기준」을 계산해 저하를 찾습니다. 작업일보에 「Main 압력 기준」 같은 기준 칸이 있으면 그 칸을 먼저 씁니다.'),
+        h('div', { class: 'btn-row' },
+          h('button', { type: 'button', class: 'btn btn-primary', onclick: suggestStdsNow }, '작업일보에서 기준 초안 만들기(모델별 가운데값)'),
+          h('a', { class: 'btn', href: '#/settings' }, '설정에서 직접 넣기 · 엑셀 붙여 넣기'))));
+    } else {
+      if (st.zeroShare >= 0.9) out.push(h('p', { class: 'alert info' }, '압력 칸 값의 ' + L.pctText(st.zeroShare, 0) + '가 기준과 똑같습니다. 지금 작업일보에 실제 압력이 아니라 기준(설정) 값을 적고 있는 것으로 보입니다. 실제 값(act)을 적기 시작하면 같은 화면에서 저하·차이가 바로 보입니다 — 실제 값을 따로 적는 칸(예: 「Main 압력 실제」)을 더해도 됩니다.'));
+      if (st.noStd.length) out.push(h('p', { class: 'alert warn' }, '작업표준이 없는 ' + st.label + ': ' + st.noStd.join(', ') + ' — 이 작업은 기준 대비에서 빠졌습니다. 설정에서 넣어 주세요.'));
+      out.push(h('section', { class: 'card' }, h('h2', null, st.label + '별 기준 대비 실제'),
+        stdTable(st, 'main', 'Hydro press Main 압력'), stdTable(st, 'cushion', '쿠션 압력'),
+        h('p', { class: 'note' }, '기준·허용 폭은 설정의 「압력 작업표준」 표(작업일보에 기준 칸이 있으면 그 값)입니다. 허용 폭이 비어 있으면 0 으로 보아 기준보다 조금만 낮아도 「허용 넘게 낮음」으로 셉니다.')));
+      out.push(h('section', { class: 'card' }, h('h2', null, '기준 대비 차이 구간별 ' + L.metricLabel(mt) + '률'),
+        h('div', { class: 'dim-grid' }, ['cushionStd', 'mainStd', 'cushionDev', 'mainDev'].filter(function (d) { return L.dimAvailable(ctx, d); }).map(function (d) { return dimBox(ctx, d, mt); })),
+        h('p', { class: 'note' }, '「실제 − 기준」이 0 이면 기준 그대로 친 작업입니다. 모델마다 기준이 달라도 차이로 바꾸면 한 그래프에서 비교할 수 있습니다. 상관만 보여 줄 뿐 원인을 확정하지 않습니다.')));
+      out.push(h('section', { class: 'card' }, h('h2', null, st.label + '별 「실제 − 기준」 분포'),
+        h('div', { class: 'dim-grid' }, devDistCard(ctx, st.by, 'cushionDev', '쿠션 압력 − 기준'), devDistCard(ctx, st.by, 'mainDev', 'Main 압력 − 기준'))));
+      if (L.dimAvailable(ctx, 'cushionStd')) out.push(crossCard(ctx, st.by, 'cushionStd', mt, st.label + ' × 쿠션 압력 작업표준 대비'));
+      out.push(alertCard(ctx, an));
+    }
+    out.push(repairCard(ctx, an));
+    return out;
+  }
+  function alertCard(ctx, an) {
+    var text = L.alertText(an.alerts, { from: ctx.from, to: ctx.to });
+    var box = h('textarea', { rows: 10, readonly: true, class: 'mono' }); box.value = text;
+    return h('section', { class: 'card', id: 'alerts' }, h('h2', null, '설비보전 · 공무팀 전파 목록 — 압력 저하 ' + an.alerts.length + '건'),
+      h('p', { class: 'note' }, 'Main 또는 쿠션 압력이 그 ' + an.std.label + '의 「기준 − 허용」보다 낮았던 작업입니다. 아래 글을 복사해 메신저·메일로 보내 주세요(이 도구는 직접 보내지 않습니다).'),
+      box,
+      h('div', { class: 'btn-row', style: 'margin:10px 0' },
+        h('button', { type: 'button', class: 'btn btn-primary', onclick: function () { copyText(text); } }, '전파 글 복사'),
+        h('button', { type: 'button', class: 'btn', onclick: function () {
+          var wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(L.alertsToAoa(an.alerts)), '압력 저하 전파');
+          XLSX.writeFile(wb, '압력저하_전파목록_' + ctx.from + '_' + ctx.to + '.xlsx');
+        } }, '전파 목록 엑셀')),
+      an.alerts.length ? h('details', null, h('summary', null, '목록 표로 보기 (' + an.alerts.length + '건)'),
+        table(['일자', '항목', '작업모델', '금형', '기준', '실제', '실제 − 기준', '작업수량', '불량률'], an.alerts.map(function (a) {
+          return [a.date, a.item, a.model, a.die, L.fmtNum(a.std) + (a.tol ? ' ±' + L.fmtNum(a.tol) : ''), L.fmtNum(a.act), L.fmtNum(L.round(a.dev, 1)), N(a.qty), pct(a.rate)];
+        }), { num: [0, 0, 0, 0, 1, 1, 1, 1, 1] })) : null);
+  }
+  function repairCard(ctx, an) {
+    var S0 = ctx.S, types = ctx.types.slice(0, 3);
+    if (!db.repairs.length) return h('section', { class: 'card' }, h('h2', null, '설비(Press) 수선 전후'),
+      h('p', { class: 'alert info' }, '설정 화면에 설비 수선·점검·부품교체 이력을 넣으면 수선 전후 ' + S0.windowDays + '일의 불량률·압력 저하 행 수·「실제 − 기준」을 비교합니다. 예: samples/설비_수선이력_샘플.xlsx'));
+    function dv(v) { return v == null ? '-' : (v > 0 ? '+' : '') + L.fmtNum(L.round(v, 1)); }
+    return h('section', { class: 'card' }, h('h2', null, '설비(Press) 수선 전후 ' + S0.windowDays + '일'),
+      table(['설비', '일자', '구분', '전 불량률', '후 불량률', '변화'].concat(types.map(function (t) { return t + ' 전 → 후'; })).concat(['압력 저하 행 전 → 후', '쿠션 − 기준 전 → 후', 'Main − 기준 전 → 후', '내용']), an.repairs.map(function (m) {
+        return { cls: m.enough ? null : 'small', cells: [m.equip, m.date, m.kind, m.before.rows ? pct(m.before.rate) + ' (작업 ' + N(m.before.qty) + ')' : '기록 없음', m.after.rows ? pct(m.after.rate) + ' (작업 ' + N(m.after.qty) + ')' : '기록 없음',
+          m.change == null ? '-' : (m.change > 0 ? '+' : '') + L.round(m.change * 100, 2) + '%p'].concat(types.map(function (t) {
+            return L.pctText(m.before.qty ? (m.before.types[t] || 0) / m.before.qty : null, 2) + ' → ' + L.pctText(m.after.qty ? (m.after.types[t] || 0) / m.after.qty : null, 2);
+          })).concat([m.before.lowRows + ' → ' + m.after.lowRows, dv(m.before.cushionDev) + ' → ' + dv(m.after.cushionDev), dv(m.before.mainDev) + ' → ' + dv(m.after.mainDev), (m.matched ? '' : '작업일보에 없는 설비 · ') + (m.enough ? '' : '표본 적음 · ') + (m.note || '')]),
+          tdCls: { 5: m.change < 0 ? '' : m.change > 0 ? 'over' : '' } };
+      }), { num: [0, 0, 0, 1, 1, 1].concat(types.map(function () { return 1; })).concat([1, 1, 1, 0]) }),
+      h('p', { class: 'note' }, '작업일보에 설비(호기) 칸이 있으면 같은 설비의 작업만, 없으면(프레스 한 대) 모든 작업으로 전후를 봅니다. 압력 저하 행·「실제 − 기준」은 작업표준이 있을 때만 셉니다.'));
+  }
+  function exportPress() {
+    var ctx = context(), mt = metric(ctx), an = L.analyze(ctx, mt), wb = XLSX.utils.book_new();
+    if (an.std.has) {
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(L.stdToAoa(an.std)), '기준 대비 실제');
+      ['mainStd', 'cushionStd', 'mainDev', 'cushionDev'].forEach(function (d) { if (an.dims[d]) XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(L.groupToAoa(an.dims[d])), L.DIMS[d].label.replace(/[\\\/?*\[\]:]/g, '').slice(0, 28)); });
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(L.alertsToAoa(an.alerts)), '압력 저하 전파');
+    }
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(repairAoa(an)), '설비 수선 전후');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['작업모델/금형', 'Main 기준', 'Main 허용(±)', '쿠션 기준', '쿠션 허용(±)']].concat(db.stds.rows.map(function (r) { return [r.key, r.main, r.mainTol, r.cushion, r.cushionTol]; }))), '작업표준');
+    XLSX.writeFile(wb, '압력기준_설비수선_' + ctx.from + '_' + ctx.to + '.xlsx');
+  }
+  function repairAoa(an) {
+    var aoa = [['설비', '일자', '구분', '내용', '전 작업수량', '전 불량률(%)', '후 작업수량', '후 불량률(%)', '변화(%p)', '전 압력 저하 행', '후 압력 저하 행', '표본']];
+    an.repairs.forEach(function (m) { aoa.push([m.equip, m.date, m.kind, m.note, m.before.qty, m.before.rate == null ? '' : L.round(m.before.rate * 100, 2), m.after.qty, m.after.rate == null ? '' : L.round(m.after.rate * 100, 2), m.change == null ? '' : L.round(m.change * 100, 2), m.before.lowRows, m.after.lowRows, m.enough ? '' : '표본 적음']); });
+    return aoa;
   }
 
   /* ── 설정 ───────────────────────────────── */
@@ -679,7 +826,59 @@
       db.maint = L.cleanMaint(db.maint.concat(r.items)); save();
       toast((db.maint.length - before) + '건 넣었습니다' + (r.bad.length ? ' · 못 읽은 줄 ' + r.bad.join(', ') : '') + '.'); render();
     }
+    var maintFile = sheetFileInput(function (text) { paste.value = text; pasteMaint(); });
+    // 압력 작업표준 (모델·금형별)
+    var stdBy = h('select', null, h('option', { value: 'model' }, '작업모델'), h('option', { value: 'die' }, '금형'));
+    stdBy.value = db.stds.by;
+    stdBy.addEventListener('change', function () { db.stds = L.cleanStds({ by: stdBy.value, rows: db.stds.rows }); save(); render(); });
+    var keyList = []; db.records.forEach(function (r) { var k = r[db.stds.by]; if (k && keyList.indexOf(k) < 0) keyList.push(k); }); keyList.sort();
+    var sKey = h('input', { list: 'stdKeyList', placeholder: '예: ' + (keyList[0] || 'SMP-01'), autocomplete: 'off' });
+    var sMain = num(null), sMainTol = num(null), sCu = num(null), sCuTol = num(null);
+    function addStd() {
+      if (!sKey.value.trim() || (sMain.value === '' && sCu.value === '')) { toast((db.stds.by === 'die' ? '금형' : '작업모델') + '과 기준 값을 넣어 주세요.', true); return; }
+      var rows = db.stds.rows.filter(function (r) { return r.key !== sKey.value.trim(); });
+      rows.push({ key: sKey.value.trim(), main: sMain.value, mainTol: sMainTol.value, cushion: sCu.value, cushionTol: sCuTol.value });
+      db.stds = L.cleanStds({ by: db.stds.by, rows: rows }); save(); toast('작업표준을 넣었습니다.'); render();
+    }
+    var stdPaste = h('textarea', { rows: 5, placeholder: '작업모델\tMain 기준\tMain 허용\t쿠션 기준\t쿠션 허용\nSMP-01\t235\t15\t55\t8' });
+    function pasteStds() {
+      var r = L.parseStdText(stdPaste.value, db.stds.by);
+      if (!r.stds.rows.length) { toast('읽을 줄이 없습니다. 「모델 · Main 기준 · Main 허용 · 쿠션 기준 · 쿠션 허용」 순서인지 확인해 주세요.', true); return; }
+      var keys = r.stds.rows.map(function (x) { return x.key; });
+      db.stds = L.cleanStds({ by: db.stds.by, rows: db.stds.rows.filter(function (x) { return keys.indexOf(x.key) < 0; }).concat(r.stds.rows) }); save();
+      toast(r.stds.rows.length + '개 넣었습니다(같은 이름은 새 값으로)' + (r.bad.length ? ' · 못 읽은 줄 ' + r.bad.join(', ') : '') + '.'); render();
+    }
+    var stdFile = sheetFileInput(function (text) { stdPaste.value = text; pasteStds(); });
+    function stdCell(row, k) {
+      var i = num(row[k]);
+      i.addEventListener('change', function () {
+        var t = db.stds.rows.filter(function (x) { return x.key === row.key; })[0]; if (!t) return;
+        t[k] = i.value === '' ? null : Number(i.value); db.stds = L.cleanStds(db.stds); save(); toast('작업표준을 고쳤습니다.');
+      });
+      i.setAttribute('aria-label', row.key + ' ' + k);
+      return i;
+    }
+    var stdMissing = keyList.filter(function (k) { return !db.stds.rows.some(function (r) { return r.key === k; }); });
+    // 설비(Press) 수선 이력
+    var equips = []; db.records.forEach(function (r) { if (r.press && equips.indexOf(r.press) < 0) equips.push(r.press); });
+    db.repairs.forEach(function (m) { if (equips.indexOf(m.equip) < 0) equips.push(m.equip); });
+    var rEquip = h('input', { list: 'equipList', placeholder: '예: ' + (equips[0] || 'Hydro press'), autocomplete: 'off' }), rDate = h('input', { type: 'date' });
+    var rKind = h('select', null, L.REPAIR_KINDS.map(function (k) { return h('option', { value: k }, k); })), rNote = h('input', { placeholder: '예: 쿠션 실린더 씰 교체' });
+    function addRepair() {
+      if (!rDate.value) { toast('일자를 넣어 주세요.', true); return; }
+      db.repairs = L.cleanRepairs(db.repairs.concat([{ equip: rEquip.value, date: rDate.value, kind: rKind.value, note: rNote.value }])); save(); toast('설비 수선 이력을 넣었습니다.'); render();
+    }
+    var rPaste = h('textarea', { rows: 5, placeholder: '설비\t일자\t구분\t내용\nHydro press\t2026-05-22\t부품교체\t쿠션 실린더 씰 교체' });
+    function pasteRepairs() {
+      var r = L.parseRepairText(rPaste.value);
+      if (!r.items.length) { toast('읽을 줄이 없습니다. 「설비 · 일자 · 구분 · 내용」 순서인지 확인해 주세요.', true); return; }
+      var before = db.repairs.length;
+      db.repairs = L.cleanRepairs(db.repairs.concat(r.items)); save();
+      toast((db.repairs.length - before) + '건 넣었습니다' + (r.bad.length ? ' · 못 읽은 줄 ' + r.bad.join(', ') : '') + '.'); render();
+    }
+    var repairFile = sheetFileInput(function (text) { rPaste.value = text; pasteRepairs(); });
     var ctx = db.records.length ? context() : null;
+    var rEff = ctx ? L.repairEffects(L.buildContext(db.records, { settings: db.settings, stds: db.stds, repairs: db.repairs }), 'all') : [];
     var eff = ctx ? L.maintEffects(L.buildContext(db.records, { settings: db.settings, maint: db.maint }), 'all') : [];
     function effOf(m) { return eff.filter(function (e) { return e.die === m.die && e.date === m.date; })[0]; }
     var unknownDies = db.maint.map(function (m) { return m.die; }).filter(function (d, i, a) { return a.indexOf(d) === i && dies.indexOf(d) < 0; });
@@ -692,7 +891,7 @@
       }).catch(function (e) { toast('불러오지 못했습니다: ' + e.message, true); });
     });
     return [
-      pageHead('설정', '목표 · 기준 · 금형 보수 이력 · AI 연결 · 백업'),
+      pageHead('설정', '목표 · 기준 · 금형 보수 · 압력 작업표준 · 설비 수선 · AI 연결 · 백업'),
       h('section', { class: 'card' }, h('h2', null, '목표와 분석 기준'),
         h('div', { class: 'form-grid' },
           fld('목표 불량률 (%)', inp.target, '제출 글: 2% 수준으로 낮추기'),
@@ -715,7 +914,7 @@
           h('button', { type: 'button', class: 'btn btn-primary', onclick: addMaint }, '넣기')),
         h('details', { style: 'margin-top:10px' }, h('summary', null, '엑셀에서 여러 줄 붙여 넣기'),
           h('p', { class: 'note' }, '엑셀에서 「금형 · 일자 · 구분 · 내용」 네 칸을 복사해 붙여 넣어 주세요(머리 줄은 있어도 됩니다). 예: samples/금형_보수이력_샘플.xlsx'),
-          paste, h('div', { class: 'btn-row', style: 'margin-top:8px' }, h('button', { type: 'button', class: 'btn', onclick: pasteMaint }, '붙여 넣은 줄 넣기'))),
+          paste, h('div', { class: 'btn-row', style: 'margin-top:8px' }, h('button', { type: 'button', class: 'btn', onclick: pasteMaint }, '붙여 넣은 줄 넣기'), h('label', { class: 'btn' }, maintFile, '엑셀 파일로 넣기'))),
         unknownDies.length ? h('p', { class: 'alert warn' }, '작업일보에 없는 금형 이름: ' + unknownDies.join(', ') + ' — 이름이 작업일보와 같은지 확인해 주세요.') : null,
         db.maint.length ? table(['금형', '일자', '구분', '내용', '전 ' + s.windowDays + '일', '후 ' + s.windowDays + '일', ''], db.maint.map(function (m, i) {
           var e = effOf(m);
@@ -723,6 +922,37 @@
             h('button', { type: 'button', class: 'btn btn-sm', onclick: function () { db.maint.splice(i, 1); save(); render(); } }, '지우기')];
         }), { num: [0, 0, 0, 0, 1, 1, 0] }) : null,
         db.maint.length ? h('div', { class: 'btn-row', style: 'margin-top:8px' }, h('button', { type: 'button', class: 'btn btn-danger', onclick: function () { if (confirm('보수 이력을 모두 지울까요?')) { db.maint = []; save(); render(); } } }, '이력 모두 지우기')) : null),
+      h('section', { class: 'card', id: 'stds' }, h('h2', null, '압력 작업표준 — 모델 · 금형별 기준과 허용 폭 (' + db.stds.rows.length + '개)'),
+        h('p', { class: 'note' }, '모델(또는 금형)마다 Main·쿠션 압력의 기준과 허용 폭(±)을 넣으면 ⑥ 화면에서 행마다 「실제 − 기준」을 보고, 「기준 − 허용」보다 낮은 작업을 설비보전·공무팀 전파 목록에 올립니다. 허용을 비우면 0 입니다. 작업일보에 기준 칸(「Main 압력 기준」 등)이 있으면 그 칸이 먼저입니다.'),
+        h('div', { class: 'inline-form' }, fld('찾는 칸', stdBy, '작업일보의 이 칸 값으로 기준을 찾습니다')),
+        h('datalist', { id: 'stdKeyList' }, keyList.map(function (k) { return h('option', { value: k }); })),
+        h('div', { class: 'inline-form' }, fld(db.stds.by === 'die' ? '금형' : '작업모델', sKey), fld('Main 기준', sMain), fld('Main 허용(±)', sMainTol), fld('쿠션 기준', sCu), fld('쿠션 허용(±)', sCuTol),
+          h('button', { type: 'button', class: 'btn btn-primary', onclick: addStd }, '넣기')),
+        h('div', { class: 'btn-row', style: 'margin-top:8px' },
+          db.records.length ? h('button', { type: 'button', class: 'btn', onclick: function () { if (!db.stds.rows.length || confirm('작업일보 압력 값의 가운데값으로 기준을 다시 채울까요? (허용 폭은 그대로 둡니다)')) suggestStdsNow(); } }, '작업일보에서 기준 초안 채우기(가운데값)') : null),
+        h('details', { style: 'margin-top:10px' }, h('summary', null, '엑셀에서 여러 줄 붙여 넣기 · 엑셀 파일로 넣기'),
+          h('p', { class: 'note' }, '「모델(또는 금형) · Main 기준 · Main 허용 · 쿠션 기준 · 쿠션 허용」 다섯 칸(머리 줄은 있어도 됩니다). 같은 이름은 새 값으로 바뀝니다. 예: samples/압력_작업표준_샘플.xlsx'),
+          stdPaste, h('div', { class: 'btn-row', style: 'margin-top:8px' }, h('button', { type: 'button', class: 'btn', onclick: pasteStds }, '붙여 넣은 줄 넣기'), h('label', { class: 'btn' }, stdFile, '엑셀 파일로 넣기'))),
+        stdMissing.length && db.stds.rows.length ? h('p', { class: 'alert warn' }, '작업일보에는 있는데 작업표준이 없는 ' + (db.stds.by === 'die' ? '금형' : '작업모델') + ': ' + stdMissing.join(', ')) : null,
+        db.stds.rows.length ? table([db.stds.by === 'die' ? '금형' : '작업모델', 'Main 기준', 'Main 허용(±)', '쿠션 기준', '쿠션 허용(±)', ''], db.stds.rows.map(function (r, i) {
+          return [r.key, stdCell(r, 'main'), stdCell(r, 'mainTol'), stdCell(r, 'cushion'), stdCell(r, 'cushionTol'),
+            h('button', { type: 'button', class: 'btn btn-sm', onclick: function () { db.stds.rows.splice(i, 1); save(); render(); } }, '지우기')];
+        }), { cls: 'std-edit' }) : null,
+        db.stds.rows.length ? h('div', { class: 'btn-row', style: 'margin-top:8px' }, h('button', { type: 'button', class: 'btn btn-danger', onclick: function () { if (confirm('작업표준을 모두 지울까요?')) { db.stds = L.cleanStds({ by: db.stds.by }); save(); render(); } } }, '작업표준 모두 지우기')) : null),
+      h('section', { class: 'card', id: 'repairs' }, h('h2', null, '설비(Press) 수선 이력 (' + db.repairs.length + '건)'),
+        h('p', { class: 'note' }, '프레스 수선·점검·부품교체한 날을 넣으면 ⑥ 화면에서 전후 ' + s.windowDays + '일의 불량률(유형별)·압력 저하 행 수·「실제 − 기준」을 비교합니다. 작업일보에 설비(호기) 칸이 있으면 설비 이름을 그 칸과 똑같이 적어 주세요(없으면 모든 작업에 적용).'),
+        h('datalist', { id: 'equipList' }, equips.map(function (d) { return h('option', { value: d }); })),
+        h('div', { class: 'inline-form' }, fld('설비', rEquip), fld('일자', rDate), fld('구분', rKind), fld('내용(선택)', rNote),
+          h('button', { type: 'button', class: 'btn btn-primary', onclick: addRepair }, '넣기')),
+        h('details', { style: 'margin-top:10px' }, h('summary', null, '엑셀에서 여러 줄 붙여 넣기 · 엑셀 파일로 넣기'),
+          h('p', { class: 'note' }, '「설비 · 일자 · 구분 · 내용」 네 칸(머리 줄은 있어도 됩니다). 예: samples/설비_수선이력_샘플.xlsx'),
+          rPaste, h('div', { class: 'btn-row', style: 'margin-top:8px' }, h('button', { type: 'button', class: 'btn', onclick: pasteRepairs }, '붙여 넣은 줄 넣기'), h('label', { class: 'btn' }, repairFile, '엑셀 파일로 넣기'))),
+        db.repairs.length ? table(['설비', '일자', '구분', '내용', '전 ' + s.windowDays + '일', '후 ' + s.windowDays + '일', '압력 저하 행 전 → 후', ''], db.repairs.map(function (m, i) {
+          var e = rEff.filter(function (x) { return x.equip === m.equip && x.date === m.date && x.kind === m.kind; })[0];
+          return [m.equip, m.date, m.kind, m.note, e && e.before.rows ? pct(e.before.rate) : '-', e && e.after.rows ? pct(e.after.rate) : '-', e ? e.before.lowRows + ' → ' + e.after.lowRows : '-',
+            h('button', { type: 'button', class: 'btn btn-sm', onclick: function () { db.repairs.splice(i, 1); save(); render(); } }, '지우기')];
+        }), { num: [0, 0, 0, 0, 1, 1, 1, 0] }) : null,
+        db.repairs.length ? h('div', { class: 'btn-row', style: 'margin-top:8px' }, h('button', { type: 'button', class: 'btn btn-danger', onclick: function () { if (confirm('설비 수선 이력을 모두 지울까요?')) { db.repairs = []; save(); render(); } } }, '이력 모두 지우기')) : null),
       AIP.settingsCard({ toast: toast, onChange: render }),
       h('section', { class: 'card' }, h('h2', null, '백업'),
         h('p', { class: 'note' }, '쌓인 작업일보는 이 브라우저에만 있습니다. 다른 PC 로 옮기거나 브라우저 정리 전에 JSON 으로 받아 두세요. (파일에는 작업자 칸도 들어 있으니 보관에 주의해 주세요)'),
@@ -740,6 +970,7 @@
     { id: 'cond', no: '③', t: '4M · 계절 분석', s: '불량이 몰린 조건', fn: pageCond },
     { id: 'ai', no: '④', t: 'AI 프롬프트', s: '사실만 · 이름 가림', fn: pageAi },
     { id: 'report', no: '⑤', t: '보고서', s: '인쇄·Word·엑셀', fn: pageReport },
+    { id: 'press', no: '⑥', t: '압력 기준 · 설비', s: '작업표준·저하 전파·수선', fn: pagePress },
     { id: 'settings', no: '설', t: '설정', s: '목표·보수 이력·AI', fn: pageSettings }
   ];
   function route() { var id = (location.hash || '').replace(/^#\//, '').split('?')[0]; return PAGES.filter(function (p) { return p.id === id; })[0] || (db.records.length ? PAGES[3] : PAGES[0]); }
@@ -753,7 +984,7 @@
     document.getElementById('dataChip').textContent = db.records.length ? '작업일보 ' + L.monthsOf(db.records).length + '개월 · ' + L.fmtNum(db.records.length) + '행 · ' + rg.from + ' ~ ' + rg.to : '데이터 없음';
     var b = document.getElementById('sampleBanner');
     b.hidden = !db.sample;
-    b.textContent = '지금 보시는 것은 가상 샘플 12개월입니다(가짜 금형 DIE-…, 모델 SMP-…, 소재사A~C, 작업자A~E). 금형 DIE-B01 마모, 겨울 소재사B Crack, 쿠션 압력 65 이상 Crack 증가를 일부러 심어 두었고, 압력 정상 범위·보수 이력도 가상 값입니다. 실제 파일을 넣기 전에 「모든 데이터 지우기」를 해 주세요.';
+    b.textContent = '지금 보시는 것은 가상 샘플 12개월입니다(가짜 금형 DIE-…, 모델 SMP-…, 소재사A~C, 작업자A~E). 금형 DIE-B01 마모, 겨울 소재사B Crack, 쿠션 압력 65 이상 Crack 증가, 소재 로트 A-2607 Crack, 5월 쿠션 압력 저하(주름)·8월 Main 압력 저하를 일부러 심어 두었고, 압력 정상 범위·모델별 압력 작업표준·금형 보수·설비 수선 이력도 가상 값입니다. 실제 파일을 넣기 전에 「모든 데이터 지우기」를 해 주세요.';
     main.innerHTML = '';
     add(main, p.fn());
     document.title = p.t + ' — Deep drawing 불량률 분석';

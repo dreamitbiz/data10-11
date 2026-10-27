@@ -17,12 +17,16 @@
   /* ── 1. 열 이름 ────────────────────────────────────────────────
      제출 글의 작업일보 항목: 작업일자 · 작업자 · Hydro press main 압력 · 쿠션 압력 · 금형 · 작업모델 · 소재 메이커 · 소재규격 · 작업수량 · 불량수량.
      머리행 글자는 공백·괄호·가운데점·빗금을 빼고 소문자로 맞추고, 끝의 단위(bar·MPa·kgf/cm2·개 …)를 뗀 뒤 별칭과 비교합니다.
-     소재 로트·불량유형은 제출 글에 없지만(기획서 10장 ②④ 확인 중) 있으면 함께 읽습니다. */
+     소재 로트·불량유형은 제출 글에 없지만(기획서 10장 ②④ 확인 중) 있으면 함께 읽습니다.
+     3차(11장): 압력 기준 칸(「Main 압력 기준」 등)·설비(호기) 칸이 있으면 함께 읽습니다. 없으면 설정의 모델별 작업표준을 씁니다. */
   var FIELDS = [
     { id: 'date', label: '작업일자', req: true, aliases: ['작업일자', '작업일', '일자', '날짜', '생산일자', '작업날짜', 'date'] },
     { id: 'worker', label: '작업자', req: false, aliases: ['작업자', '작업자명', '성명', '작업자이름', '담당자'] },
     { id: 'main', label: 'Hydro press Main 압력', req: false, aliases: ['hydropressmain압력', 'hydropressmain', 'hydropress압력', 'main압력', '메인압력', '주압력', '프레스압력', 'press압력', 'main', 'mainpressure', 'hydro압력', '유압압력'] },
     { id: 'cushion', label: '쿠션 압력', req: false, aliases: ['쿠션압력', '쿠션', '쿠션압', 'cushion압력', 'cushion', 'cushionpressure'] },
+    { id: 'mainSpec', label: 'Main 압력 기준(작업표준)', req: false, aliases: ['main압력기준', 'main기준', 'main기준압력', '기준main압력', 'main압력표준', 'main표준', 'mainstd', 'mainspec', '메인압력기준', 'hydropressmain압력기준'] },
+    { id: 'cushionSpec', label: '쿠션 압력 기준(작업표준)', req: false, aliases: ['쿠션압력기준', '쿠션기준', '쿠션기준압력', '기준쿠션압력', '쿠션압력표준', '쿠션표준', 'cushionstd', 'cushionspec'] },
+    { id: 'press', label: '설비(프레스 호기)', req: false, aliases: ['설비', '설비명', '설비번호', '설비no', '프레스', '프레스호기', '호기', 'press', 'pressno', '장비', '장비명'] },
     { id: 'die', label: '금형', req: true, aliases: ['금형', '금형번호', '금형no', '금형명', '금형코드', 'die', 'dieno', '다이'] },
     { id: 'model', label: '작업모델', req: false, aliases: ['작업모델', '모델', '모델명', '제품', '제품명', '품번', '품명', '작업품번'] },
     { id: 'maker', label: '소재 메이커', req: false, aliases: ['소재메이커', '메이커', '소재업체', '소재제조사', '제조사', 'maker', '소재maker', '공급사'] },
@@ -129,8 +133,10 @@
     if (!n) return null;
     for (var i = 0; i < FIELDS.length; i++) if (FIELDS[i].aliases.indexOf(n) >= 0) return FIELDS[i].id;
     // 비슷한 머리(예: 「Hydro press 압력」「쿠션 설정압」「소재 MAKER」)
-    if (/쿠션|cushion/.test(n)) return 'cushion';
-    if (/(main|메인|hydro|주압)/.test(n) && /(압|press|pressure)/.test(n)) return 'main';
+    // 「기준·표준·std」가 붙으면 작업표준 칸입니다(「설정압」은 지금처럼 압력 값으로 읽음 — 작업일보에 설정값을 적는 곳이 많아서)
+    var isStd = /(기준|표준|std|spec)/.test(n);
+    if (/쿠션|cushion/.test(n)) return isStd ? 'cushionSpec' : 'cushion';
+    if (/(main|메인|hydro|주압)/.test(n) && /(압|press|pressure)/.test(n)) return isStd ? 'mainSpec' : 'main';
     if (/메이커|maker/.test(n)) return 'maker';
     if (/로트|lot/.test(n)) return 'lot';
     return null;
@@ -166,12 +172,50 @@
       }
       return { map: map, typeCols: typeCols, headers: headers, dup: dup, groups: groups };
     }
+    /* 두 줄 머리 — 윗줄이 머리행이고 아랫줄에 작은 머리가 있는 모양.
+       예) 윗줄: 작업일자 | 압력(가로 병합) | | 소재(가로 병합) | | 작업수량 …   아랫줄: | Main | 쿠션 | 메이커 | 규격 | …
+       「작업일자」처럼 세로로 병합된 칸은 아랫줄이 비어 있어 윗줄만 보면 머리행이 되는데, 그러면 「소재」 칸 하나가
+       소재규격으로 읽혀 메이커 값이 소재규격으로 들어갔습니다(3차 수정 — 기획서 11.1). 아랫줄에 글자가 있으면 「윗줄 + 아랫줄」로 다시 맞춥니다. */
+    function isSubHeader(r) {
+      var row = aoa[r + 1] || [], txt = 0;
+      for (var c = 0; c < row.length; c++) {
+        var v = row[c];
+        if (v == null || str(v) === '') continue;
+        if (typeof v === 'number' || v instanceof Date || Object.prototype.toString.call(v) === '[object Date]' || toISO(v)) return false; // 자료 줄
+        if (!isNaN(toNum(v)) && toNum(v) != null) return false;
+        txt++;
+      }
+      return txt > 0;
+    }
+    function readTwo(r) {
+      var top = aoa[r] || [], sub = aoa[r + 1] || [], width = Math.max(top.length, sub.length);
+      var map = {}, typeCols = [], headers = [], dup = [], cur = '';
+      for (var c = 0; c < width; c++) {
+        var t = str(top[c]), b = str(sub[c]);
+        if (t) cur = t; else if (!b) cur = '';
+        var g = t || cur, fid = null, ty = null, label = t;
+        if (b) {
+          fid = g ? matchField(g + b) : null; ty = fid || !g ? null : matchType(g + b);
+          if (!fid && !ty) { fid = matchField(b); ty = fid ? null : matchType(b); }
+          label = g && g !== b ? g + ' ' + b : b;
+        } else if (t) { fid = matchField(t); ty = fid ? null : matchType(t); }
+        headers.push(label);
+        if (fid) { if (map[fid] == null) map[fid] = c; else dup.push({ label: label, fid: fid }); }
+        else if (ty && !typeCols.some(function (x) { return x.type === ty; })) typeCols.push({ type: ty, col: c });
+      }
+      return { map: map, typeCols: typeCols, headers: headers, dup: dup, groups: [], two: true };
+    }
+    function scoreOf(rd) { return Object.keys(rd.map).length + (rd.typeCols.length ? 1 : 0); }
+    function usable(m) { return m.date != null && m.qty != null && (m.defect != null || m.die != null); }
     var best = -1, bestScore = 0, bestRead = null;
     for (var r = 0; r < limit; r++) {
       var rd = readRow(r);
-      var m = rd.map;
-      var score = Object.keys(m).length + (rd.typeCols.length ? 1 : 0);
-      if (m.date != null && m.qty != null && (m.defect != null || m.die != null) && score > bestScore) { best = r; bestScore = score; bestRead = rd; }
+      var score = scoreOf(rd);
+      if (usable(rd.map) && score > bestScore) { best = r; bestScore = score; bestRead = rd; }
+      if (r + 1 < aoa.length && isSubHeader(r)) {
+        var r2 = readTwo(r), s2 = scoreOf(r2) + r2.dup.filter(function (d) { return d.fid === 'main' || d.fid === 'cushion'; }).length; // 「설정·실제」 두 칸도 셈
+        if (usable(r2.map) && s2 > bestScore) { best = r + 1; bestScore = s2; bestRead = r2; }
+      }
     }
     var out = { headerRow: best, groupRow: -1, map: {}, typeCols: [], headers: [], missing: [], warnings: [] };
     if (best < 0 || bestScore < 3) {
@@ -181,7 +225,19 @@
       return out;
     }
     out.map = bestRead.map; out.typeCols = bestRead.typeCols; out.headers = bestRead.headers;
-    if (bestRead.groups.length) out.groupRow = best - 1;
+    if (bestRead.groups.length || bestRead.two) out.groupRow = best - 1;
+    // 같은 압력 칸이 두 번(예: 「Main 압력 설정」「Main 압력 실제」) — 「실제·측정」 쪽을 압력 값으로, 다른 쪽을 기준으로
+    bestRead.dup = bestRead.dup.filter(function (d) {
+      if (d.fid !== 'main' && d.fid !== 'cushion') return true;
+      var sp = d.fid + 'Spec';
+      if (out.map[sp] != null) return true;
+      var col = out.headers.indexOf(d.label), first = out.map[d.fid];
+      if (/(실제|측정|실측|act)/i.test(d.label)) { out.map[sp] = first; out.map[d.fid] = col; }
+      else if (/(실제|측정|실측|act)/i.test(out.headers[first])) out.map[sp] = col;
+      else return true;
+      out.warnings.push(FIELD_BY_ID[d.fid].label + ' 칸이 두 개라 「' + out.headers[out.map[d.fid]] + '」 을 실제 값, 「' + out.headers[out.map[sp]] + '」 을 기준 값으로 읽습니다.');
+      return false;
+    });
     bestRead.dup.forEach(function (d) { out.warnings.push('「' + d.label + '」 열이 ' + FIELD_BY_ID[d.fid].label + '(으)로 한 번 더 보입니다. 앞의 것(' + colName(out.map[d.fid]) + ')을 씁니다.'); });
     // 사용자가 고른 연결이 있으면 덮어씁니다 (값 -1 = 이 파일에는 없음)
     if (overrides) Object.keys(overrides).forEach(function (fid) {
@@ -203,7 +259,8 @@
     }
     return false;
   }
-  function baseKey(r) { return [r.date, r.die, r.model, r.worker, r.maker, r.spec, r.lot, r.main, r.cushion].join('|'); }
+  // 설비(호기) 칸은 3차에 더했습니다 — 칸이 없는 작업일보는 열쇠가 1단계와 같게(다시 넣어도 두 번 세지 않게) 값이 있을 때만 붙입니다
+  function baseKey(r) { return [r.date, r.die, r.model, r.worker, r.maker, r.spec, r.lot, r.main, r.cushion].join('|') + (r.press ? '|' + r.press : ''); }
 
   /* opts: { fileName, defaultYear } → { records, warnings:[{row,msg}], skipped, summary, blankDefect } */
   function parseRows(aoa, det, opts) {
@@ -248,6 +305,9 @@
       var main = num(row, 'main', r), cushion = num(row, 'cushion', r);
       if (main != null && main <= 0) { out.warnings.push({ row: r + 1, msg: 'Main 압력 ' + main + ' 은 0 이하라 비워 둡니다.' }); main = null; }
       if (cushion != null && cushion < 0) { out.warnings.push({ row: r + 1, msg: '쿠션 압력 ' + cushion + ' 은 음수라 비워 둡니다.' }); cushion = null; }
+      var mainSpec = num(row, 'mainSpec', r), cushionSpec = num(row, 'cushionSpec', r);
+      if (mainSpec != null && mainSpec <= 0) mainSpec = null;
+      if (cushionSpec != null && cushionSpec < 0) cushionSpec = null;
       var rec = {
         date: date,
         worker: str(cell(row, 'worker')),
@@ -258,6 +318,9 @@
         maker: str(cell(row, 'maker')),
         spec: str(cell(row, 'spec')),
         lot: str(cell(row, 'lot')),
+        press: str(cell(row, 'press')),
+        mainSpec: mainSpec,
+        cushionSpec: cushionSpec,
         qty: qty,
         defect: defect,
         types: types,
@@ -420,6 +483,113 @@
     return out;
   }
 
+  /* ── 7-2. 압력 작업표준(모델·금형별 기준 값과 허용 폭) — 3차(기획서 11.3) ──
+     모델(또는 금형)마다 Main·쿠션 압력의 기준과 허용 폭(±)이 다르다는 답을 받아, 전체 하나의 정상 범위 대신 행마다 「실제 − 기준」을 봅니다.
+     기준을 찾는 순서: ① 작업일보의 기준 칸(「Main 압력 기준」 등)이 있으면 그 값 ② 설정의 작업표준 표(작업모델 또는 금형으로 찾기).
+     허용 폭을 비워 두면 0 — 기준보다 조금만 낮아도 「저하」로 셉니다. */
+  function cleanStds(o) {
+    o = o || {};
+    var by = o.by === 'die' ? 'die' : 'model', rows = [], seen = {};
+    function n(v, neg) { var x = toNum(v); return x == null || isNaN(x) || (!neg && x < 0) ? null : x; }
+    (Array.isArray(o.rows) ? o.rows : []).forEach(function (r) {
+      if (!r) return;
+      var key = str(r.key);
+      if (!key || seen[key]) return; seen[key] = 1;
+      var x = { key: key, main: n(r.main), mainTol: n(r.mainTol), cushion: n(r.cushion), cushionTol: n(r.cushionTol) };
+      if (x.main == null && x.cushion == null) return;
+      rows.push(x);
+    });
+    rows.sort(function (a, b) { return cmp(a.key, b.key); });
+    return { by: by, rows: rows };
+  }
+  /* 엑셀에서 복사한 글: 모델(또는 금형) · Main 기준 · Main 허용(±) · 쿠션 기준 · 쿠션 허용(±). 머리 줄은 건너뜁니다 */
+  function parseStdText(text, by) {
+    var rows = [], bad = [];
+    String(text || '').split(/\r?\n/).forEach(function (line, i) {
+      if (!line.trim()) return;
+      var p = (line.indexOf('\t') >= 0 ? line.split('\t') : line.split(',')).map(str);
+      if (i === 0 && toNum(p[1]) != null && isNaN(toNum(p[1]))) return; // 머리 줄
+      var main = toNum(p[1]), cushion = toNum(p[3]);
+      if (!p[0] || ((main == null || isNaN(main)) && (cushion == null || isNaN(cushion)))) { bad.push(i + 1); return; }
+      rows.push({ key: p[0], main: p[1], mainTol: p[2], cushion: p[3], cushionTol: p[4] });
+    });
+    return { stds: cleanStds({ by: by, rows: rows }), bad: bad };
+  }
+  /* 작업일보에서 기준 초안 만들기 — 모델(금형)마다 압력 값의 가운데값(중앙값). 지금 작업일보에 기준(설정) 값을 적고 있다면 그 값이 그대로 나옵니다 */
+  function median(a) { var v = a.slice().sort(function (x, y) { return x - y; }), m = v.length >> 1; return v.length ? (v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2) : null; }
+  function suggestStds(records, by, keep) {
+    by = by === 'die' ? 'die' : 'model';
+    var g = {}, old = {};
+    (keep && keep.rows || []).forEach(function (r) { old[r.key] = r; });
+    (records || []).forEach(function (r) {
+      var k = r[by]; if (!k) return;
+      var x = g[k] || (g[k] = { main: [], cushion: [] });
+      if (r.main != null) x.main.push(r.main);
+      if (r.cushion != null) x.cushion.push(r.cushion);
+    });
+    return cleanStds({ by: by, rows: Object.keys(g).map(function (k) {
+      var o = old[k] || {};
+      return { key: k, main: g[k].main.length ? round(median(g[k].main), 1) : null, mainTol: o.mainTol, cushion: g[k].cushion.length ? round(median(g[k].cushion), 1) : null, cushionTol: o.cushionTol };
+    }) });
+  }
+  /* 행의 기준 → { main, mainTol, cushion, cushionTol, from:'칸'|'표' } (없는 값은 null) */
+  function stdOf(stds, r) {
+    var t = null;
+    if (stds && stds.rows) for (var i = 0; i < stds.rows.length; i++) if (stds.rows[i].key === r[stds.by || 'model']) { t = stds.rows[i]; break; }
+    var o = { main: null, mainTol: 0, cushion: null, cushionTol: 0, mainFrom: '', cushionFrom: '' };
+    ['main', 'cushion'].forEach(function (k) {
+      if (r[k + 'Spec'] != null) { o[k] = r[k + 'Spec']; o[k + 'From'] = '칸'; }
+      else if (t && t[k] != null) { o[k] = t[k]; o[k + 'From'] = '표'; }
+      if (t && t[k + 'Tol'] != null) o[k + 'Tol'] = t[k + 'Tol'];
+    });
+    return o;
+  }
+  /* 행마다 실제 − 기준. 압력 값이나 기준이 없으면 null */
+  function devOf(stds, r) {
+    var s = stdOf(stds, r), o = { std: s };
+    ['main', 'cushion'].forEach(function (k) {
+      o[k + 'Dev'] = r[k] != null && s[k] != null ? round(r[k] - s[k], 6) : null;
+      o[k + 'Low'] = o[k + 'Dev'] != null && o[k + 'Dev'] < -s[k + 'Tol'];
+      o[k + 'High'] = o[k + 'Dev'] != null && o[k + 'Dev'] > s[k + 'Tol'];
+    });
+    return o;
+  }
+
+  /* ── 7-3. 설비(Press) 수선 이력 — 금형 보수 이력과 같은 모양(3차, 기획서 11.4) ──
+     설비 · 일자 · 구분(수선·점검·부품교체) · 내용. 작업일보에 설비(호기) 칸이 있으면 같은 설비의 작업만, 없으면(프레스 한 대) 모든 작업으로 전후를 봅니다. */
+  var REPAIR_KINDS = ['수선', '부품교체', '점검'];
+  function cleanRepairs(list) {
+    var out = [], seen = {};
+    (list || []).forEach(function (m) {
+      if (!m) return;
+      var equip = str(m.equip) || '프레스', date = toISO(m.date);
+      if (!date) return;
+      var k0 = str(m.kind), kind = /교체/.test(k0) ? '부품교체' : /점검/.test(k0) ? '점검' : '수선';
+      var k = equip + '|' + date + '|' + kind;
+      if (seen[k]) return; seen[k] = 1;
+      out.push({ equip: equip, date: date, kind: kind, note: str(m.note) });
+    });
+    return out.sort(function (a, b) { return cmp(a.date, b.date) || cmp(a.equip, b.equip); });
+  }
+  function parseRepairText(text) {
+    var items = [], bad = [];
+    String(text || '').split(/\r?\n/).forEach(function (line, i) {
+      if (!line.trim()) return;
+      var p = (line.indexOf('\t') >= 0 ? line.split('\t') : line.split(',')).map(str);
+      if (i === 0 && !toISO(p[1]) && /설비|프레스|press|장비/i.test(p[0])) return;
+      var date = toISO(p[1]);
+      if (!date) { bad.push(i + 1); return; }
+      items.push({ equip: p[0], date: date, kind: p[2] || '수선', note: p.slice(3).join(' ') });
+    });
+    return { items: cleanRepairs(items), bad: bad };
+  }
+  /* 엑셀 시트(행 배열) → 붙여 넣기 글과 같은 줄들. 날짜 칸이 Date 여도 읽게 글자로 바꿉니다 */
+  function aoaToText(aoa) {
+    return (aoa || []).map(function (row) {
+      return (row || []).map(function (v) { return v instanceof Date || Object.prototype.toString.call(v) === '[object Date]' ? toISO(v) : str(v); }).join('\t');
+    }).join('\n');
+  }
+
   /* ── 8. 합계와 비율 ────────────────────────────────────────── */
   /* 불량률은 늘 「불량 합계 ÷ 작업수량 합계」(작업량 가중). 행마다 낸 불량률의 평균이 아닙니다. */
   function countOf(r, metric) { return !metric || metric === 'all' ? r.defect : (r.types && r.types[metric]) || 0; }
@@ -477,11 +647,14 @@
   function fmtNum(n) { return n == null ? '-' : Number(round(n, 2)).toLocaleString('ko-KR'); }
   function binLabel(bins, lo, unit) { return fmtNum(lo) + ' ~ ' + fmtNum(round(lo + bins.step, 6)) + (unit ? ' ' + unit : ''); }
 
-  /* 분석에 쓰는 묶음. opts: { from, to, settings, maint } */
+  /* 「실제 − 기준」 구간 — 같은 폭(시작이 폭의 배수라 0 이 늘 구간 경계: 「0 ~ 폭」 = 기준과 같거나 조금 높음) */
+  function devBins(values) { return makeBins(values, 8); }
+  /* 분석에 쓰는 묶음. opts: { from, to, settings, maint, stds, repairs } */
   function buildContext(records, opts) {
     opts = opts || {};
     var S = cleanSettings(opts.settings);
     var maint = cleanMaint(opts.maint);
+    var stds = cleanStds(opts.stds), repairs = cleanRepairs(opts.repairs);
     var all = records || [];
     var wear = computeWear(all, maint);   // 누적 작업량은 기간 밖 작업까지 세야 맞습니다
     var list = all.filter(function (r) { return (!opts.from || r.date >= opts.from) && (!opts.to || r.date <= opts.to); });
@@ -490,15 +663,20 @@
       var o = {}; Object.keys(r).forEach(function (k) { o[k] = r[k]; });
       o.season = seasonOf(r.date); o.month = monthOf(r.date);
       o.wear = w.known ? w.cum : null; o.wearSince = w.since;
+      var dv = devOf(stds, r);
+      o.mainStd = dv.std.main; o.mainTol = dv.std.mainTol; o.mainDev = dv.mainDev; o.mainLow = dv.mainLow;
+      o.cushionStd = dv.std.cushion; o.cushionTol = dv.std.cushionTol; o.cushionDev = dv.cushionDev; o.cushionLow = dv.cushionLow;
       return o;
     });
     var bins = {
       main: makeBins(recs.map(function (r) { return r.main; }), 10),
       cushion: makeBins(recs.map(function (r) { return r.cushion; }), 10),
-      wear: makeBins(recs.map(function (r) { return r.wear; }))
+      wear: makeBins(recs.map(function (r) { return r.wear; })),
+      mainDev: devBins(recs.map(function (r) { return r.mainDev; })),
+      cushionDev: devBins(recs.map(function (r) { return r.cushionDev; }))
     };
     var rng = dateRange(recs);
-    return { recs: recs, all: all, S: S, maint: maint, bins: bins, from: opts.from || rng.from, to: opts.to || rng.to, types: typeList(recs), wearMap: wear };
+    return { recs: recs, all: all, S: S, maint: maint, stds: stds, repairs: repairs, bins: bins, from: opts.from || rng.from, to: opts.to || rng.to, types: typeList(recs), wearMap: wear };
   }
 
   /* ── 10. 보는 기준(차원) — 4M + 계절 ─────────────────────────
@@ -506,7 +684,7 @@
      Man = 작업자 · Machine = 금형·금형 누적 작업량·Main 압력·쿠션 압력 · Material = 소재 메이커·규격·로트 · Method = 작업모델 */
   var M4 = [
     { id: 'Man', label: 'Man (사람)', dims: ['worker'] },
-    { id: 'Machine', label: 'Machine (설비·금형)', dims: ['die', 'wear', 'main', 'mainRange', 'cushion', 'cushionRange'] },
+    { id: 'Machine', label: 'Machine (설비·금형)', dims: ['die', 'wear', 'main', 'mainRange', 'mainStd', 'mainDev', 'cushion', 'cushionRange', 'cushionStd', 'cushionDev'] },
     { id: 'Material', label: 'Material (소재)', dims: ['maker', 'spec', 'lot'] },
     { id: 'Method', label: 'Method (작업 방법·모델)', dims: ['model'] },
     { id: 'Env', label: '계절 (시기)', dims: ['season', 'month'] }
@@ -523,6 +701,10 @@
     mainRange: { label: 'Main 압력 정상 범위', range: 'main' },
     cushion: { label: '쿠션 압력 구간', num: 'cushion' },
     cushionRange: { label: '쿠션 압력 정상 범위', range: 'cushion' },
+    mainStd: { label: 'Main 압력 작업표준 대비', std: 'main' },
+    cushionStd: { label: '쿠션 압력 작업표준 대비', std: 'cushion' },
+    mainDev: { label: 'Main 압력 − 기준', num: 'mainDev' },
+    cushionDev: { label: '쿠션 압력 − 기준', num: 'cushionDev' },
     model: { label: '작업모델', cat: true, mask: 'model' },
     maker: { label: '소재 메이커', cat: true, mask: 'maker' },
     spec: { label: '소재규격', cat: true },
@@ -539,6 +721,13 @@
       if (x == null || !b) return null;
       var lo = binOf(b, x);
       return { key: String(lo), label: binLabel(b, lo, D.unit), order: lo, lo: lo, hi: round(lo + b.step, 6) };
+    }
+    if (D.std) {
+      var dv = r[D.std + 'Dev'], tol = r[D.std + 'Tol'] || 0;
+      if (dv == null) return null;
+      if (dv < -tol) return { key: 'low', label: '기준보다 허용 넘게 낮음 (저하)', order: 0 };
+      if (dv > tol) return { key: 'high', label: '기준보다 허용 넘게 높음', order: 2 };
+      return { key: 'ok', label: '허용 안 (기준 ± 허용)', order: 1 };
     }
     if (D.range) {
       var val = r[D.range], mn = ctx.S[D.range + 'Min'], mx = ctx.S[D.range + 'Max'];
@@ -628,7 +817,7 @@
      조합은 두 조건 각각보다 pairGain 배 이상 높고 하한도 둘보다 높을 때만 따로 보여 줍니다(한 조건으로 설명되는 조합은 빼기).
      「기대보다 많은 불량」= 그 조건의 불량 − 작업량 × 전체 불량률. 이 수가 큰 순서로 늘어놓습니다.
      통계적 원인 판정이 아니라 「먼저 볼 곳」을 고르는 거름망입니다. */
-  var HOT_SINGLE = ['season', 'worker', 'die', 'wear', 'main', 'mainRange', 'cushion', 'cushionRange', 'model', 'maker', 'spec', 'lot'];
+  var HOT_SINGLE = ['season', 'worker', 'die', 'wear', 'main', 'mainRange', 'mainStd', 'cushion', 'cushionRange', 'cushionStd', 'model', 'maker', 'spec', 'lot'];
   var HOT_PAIR = ['season', 'worker', 'die', 'wear', 'main', 'cushion', 'model', 'maker', 'spec'];
   function m4Of(dim) { for (var i = 0; i < M4.length; i++) if (M4[i].dims.indexOf(dim) >= 0) return M4[i].id; return ''; }
   function findHotspots(ctx, metric, limit) {
@@ -775,15 +964,131 @@
     var S = ctx.S, overall = aggregate(ctx.recs, metric), all = aggregate(ctx.recs, 'all');
     var gap = overall.qty > 0 ? overall.cnt - overall.qty * S.target : null;
     var dims = {};
-    ['die', 'maker', 'spec', 'model', 'worker', 'lot', 'season', 'main', 'mainRange', 'cushion', 'cushionRange', 'wear'].forEach(function (d) {
+    ['die', 'maker', 'spec', 'model', 'worker', 'lot', 'season', 'main', 'mainRange', 'mainStd', 'mainDev', 'cushion', 'cushionRange', 'cushionStd', 'cushionDev', 'wear'].forEach(function (d) {
       if (dimAvailable(ctx, d)) dims[d] = groupBy(ctx, d, metric, DIMS[d].cat ? 'excess' : 'order');
     });
     return {
       from: ctx.from, to: ctx.to, metric: metric, S: S, overall: overall, all: all, gap: gap,
       months: trend(ctx, 'month', metric), dims: dims, types: ctx.types,
       hot: findHotspots(ctx, metric), maint: maintEffects(ctx, metric), dies: dieStatus(ctx, metric),
-      hasMaint: ctx.maint.length > 0
+      hasMaint: ctx.maint.length > 0,
+      std: stdSummary(ctx), alerts: pressureAlerts(ctx), repairs: repairEffects(ctx, metric)
     };
+  }
+
+  /* ── 14-2. 작업표준 대비 · 압력 저하 전파 · 설비 수선 전후 (3차) ── */
+  /* 모델(금형)마다 기준과 실제 — 평균·가장 낮은/높은 값·평균 차이·허용 밖 행 수.
+     zeroShare: 실제 − 기준이 0 인 행의 비율. 0.9 이상이면 작업일보 압력 칸에 기준(설정) 값을 적고 있는 것으로 봅니다. */
+  function stdSummary(ctx) {
+    var by = ctx.stds.by, g = {}, out = { by: by, label: by === 'die' ? '금형' : '작업모델', main: [], cushion: [], rows: 0, zero: 0, noStd: {} };
+    ctx.recs.forEach(function (r) {
+      var k = r[by] || '(비어 있음)';
+      ['main', 'cushion'].forEach(function (p) {
+        if (r[p] == null) return;
+        if (r[p + 'Std'] == null) { out.noStd[k] = 1; return; }
+        var x = (g[p] || (g[p] = {}))[k] || (g[p][k] = { key: k, std: r[p + 'Std'], tol: r[p + 'Tol'], n: 0, qty: 0, sum: 0, min: Infinity, max: -Infinity, devSum: 0, low: 0, high: 0, lowQty: 0, lowCnt: 0 });
+        x.n++; x.qty += r.qty; x.sum += r[p]; x.min = Math.min(x.min, r[p]); x.max = Math.max(x.max, r[p]); x.devSum += r[p + 'Dev'];
+        if (r[p + 'Dev'] < -(r[p + 'Tol'] || 0)) { x.low++; x.lowQty += r.qty; x.lowCnt += r.defect; }
+        else if (r[p + 'Dev'] > (r[p + 'Tol'] || 0)) x.high++;
+        out.rows++; if (r[p + 'Dev'] === 0) out.zero++;
+      });
+    });
+    ['main', 'cushion'].forEach(function (p) {
+      out[p] = Object.keys(g[p] || {}).sort(cmp).map(function (k) {
+        var x = g[p][k]; x.mean = x.sum / x.n; x.devMean = x.devSum / x.n; return x;
+      });
+    });
+    out.noStd = Object.keys(out.noStd).sort(cmp);
+    out.zeroShare = out.rows ? out.zero / out.rows : null;
+    out.has = out.rows > 0;
+    return out;
+  }
+  /* 압력 저하 전파 목록 — 실제가 「기준 − 허용」보다 낮은 행. 같은 행에서 Main·쿠션 둘 다 낮으면 두 줄 */
+  function pressureAlerts(ctx) {
+    var out = [];
+    ctx.recs.forEach(function (r) {
+      [['main', 'Main 압력'], ['cushion', '쿠션 압력']].forEach(function (p) {
+        var k = p[0];
+        if (r[k + 'Dev'] == null || !(r[k + 'Dev'] < -(r[k + 'Tol'] || 0))) return;
+        out.push({ date: r.date, item: p[1], kind: k, die: r.die, model: r.model, press: r.press || '', worker: r.worker, std: r[k + 'Std'], tol: r[k + 'Tol'] || 0, act: r[k],
+          dev: r[k + 'Dev'], over: round(-r[k + 'Dev'] - (r[k + 'Tol'] || 0), 6), qty: r.qty, defect: r.defect, rate: r.defect / r.qty, types: r.types || {} });
+      });
+    });
+    return out.sort(function (a, b) { return cmp(a.date, b.date) || cmp(a.item, b.item) || cmp(a.model, b.model); });
+  }
+  /* 전파 글 — 설비보전·공무팀에 보낼 글자(메신저·메일에 붙여 넣기). 날짜가 이어진 저하는 한 묶음으로 */
+  function alertText(alerts, opts) {
+    opts = opts || {};
+    var L = [];
+    L.push('[설비보전·공무팀 전파] Hydro press 압력 저하 ' + (alerts.length ? alerts.length + '건' : '없음') + ' (' + (opts.from || '') + ' ~ ' + (opts.to || '') + ')');
+    if (!alerts.length) { L.push('- 작업표준(기준 − 허용)보다 낮은 압력이 없습니다.'); return L.join('\n'); }
+    var byItem = {};
+    alerts.forEach(function (a) { var k = a.item + '|' + (a.press || ''); (byItem[k] || (byItem[k] = [])).push(a); });
+    Object.keys(byItem).sort(cmp).forEach(function (k) {
+      var list = byItem[k], dates = uniq(list.map(function (a) { return a.date; })), runs = [], cur = null;
+      dates.forEach(function (d) { if (cur && daysBetween(cur.to, d) <= 3) cur.to = d; else { cur = { from: d, to: d }; runs.push(cur); } });
+      var it = k.split('|');
+      L.push('■ ' + it[0] + (it[1] ? ' (' + it[1] + ')' : '') + ' — ' + list.length + '건, ' + runs.map(function (x) { return x.from === x.to ? x.from : x.from + '~' + x.to; }).join(', '));
+      list.forEach(function (a) {
+        L.push('  - ' + a.date + ' ' + (a.model || '') + (a.die ? '(' + a.die + ')' : '') + ': 실제 ' + fmtNum(a.act) + ' / 기준 ' + fmtNum(a.std) + (a.tol ? ' ±' + fmtNum(a.tol) : '') +
+          ' → ' + fmtNum(-a.dev) + ' 낮음 · 작업 ' + fmtNum(a.qty) + ' · 불량 ' + fmtNum(a.defect) + '(' + pctText(a.rate, 1) + ')');
+      });
+    });
+    L.push('※ 점검 요청: 유압·쿠션 실린더 누유, 압력 센서·게이지, 설정값 입력 확인. 조치 후 설비 수선 이력에 적어 주세요.');
+    return L.join('\n');
+  }
+  function alertsToAoa(alerts) {
+    var aoa = [['작업일자', '항목', '설비', '작업모델', '금형', '작업자', '기준', '허용(±)', '실제', '실제 − 기준', '허용 넘은 폭', '작업수량', '불량수량', '불량률(%)']];
+    alerts.forEach(function (a) { aoa.push([a.date, a.item, a.press, a.model, a.die, a.worker, a.std, a.tol, a.act, round(a.dev, 2), round(a.over, 2), a.qty, a.defect, round(a.rate * 100, 2)]); });
+    return aoa;
+  }
+  function stdToAoa(st) {
+    var aoa = [['구분', st.label, '기준', '허용(±)', '행', '실제 평균', '가장 낮음', '가장 높음', '평균 차이(실제 − 기준)', '허용 넘게 낮음(행)', '허용 넘게 높음(행)']];
+    [['main', 'Main 압력'], ['cushion', '쿠션 압력']].forEach(function (p) {
+      st[p[0]].forEach(function (x) { aoa.push([p[1], x.key, x.std, x.tol || 0, x.n, round(x.mean, 1), x.min, x.max, round(x.devMean, 2), x.low, x.high]); });
+    });
+    return aoa;
+  }
+  /* 설비 수선 전후 — 전후 N일 불량률(유형별 포함), 압력 저하 행 수, 평균 「실제 − 기준」 */
+  function repairEffects(ctx, metric) {
+    var W = ctx.S.windowDays, out = [], hasPress = ctx.all.some(function (r) { return r.press; });
+    ctx.repairs.forEach(function (m) {
+      var rows = hasPress ? ctx.all.filter(function (r) { return r.press === m.equip; }) : ctx.all;
+      var matched = rows.length > 0;
+      if (!matched) rows = hasPress ? [] : ctx.all;
+      var from = addDays(m.date, -W), to = addDays(m.date, W);
+      function side(list) {
+        var a = aggregate(list, metric), low = 0, dsum = { main: 0, cushion: 0 }, dn = { main: 0, cushion: 0 };
+        list.forEach(function (r) {
+          var d = devOf(ctx.stds, r);
+          if (d.mainLow || d.cushionLow) low++;
+          ['main', 'cushion'].forEach(function (k) { if (d[k + 'Dev'] != null) { dsum[k] += d[k + 'Dev']; dn[k]++; } });
+        });
+        a.lowRows = low;
+        a.mainDev = dn.main ? dsum.main / dn.main : null; a.cushionDev = dn.cushion ? dsum.cushion / dn.cushion : null;
+        return a;
+      }
+      var before = side(rows.filter(function (r) { return r.date >= from && r.date < m.date; }));
+      var after = side(rows.filter(function (r) { return r.date >= m.date && r.date < to; }));
+      out.push({ equip: m.equip, date: m.date, kind: m.kind, note: m.note, before: before, after: after, matched: matched || !hasPress,
+        change: before.rate != null && after.rate != null ? after.rate - before.rate : null,
+        enough: before.qty >= ctx.S.minQty && after.qty >= ctx.S.minQty });
+    });
+    return out;
+  }
+  /* 같은 행 묶음 — 두 기준이 1:1 로 짝지어지면(예: 샘플은 금형마다 소재규격이 하나) 두 표의 숫자가 이름만 바꿔 똑같이 나옵니다.
+     ② 화면에서 「이 표는 금형 표와 같은 묶음」이라고 알려 주는 데 씁니다. */
+  function sameGrouping(ctx, a, b) {
+    var ab = {}, ba = {}, n = 0;
+    for (var i = 0; i < ctx.recs.length; i++) {
+      var r = ctx.recs[i], x = dimValue(ctx, a, r), y = dimValue(ctx, b, r);
+      if (!x && !y) continue;
+      if (!x || !y) return false;
+      if (ab[x.key] != null && ab[x.key] !== y.key) return false;
+      if (ba[y.key] != null && ba[y.key] !== x.key) return false;
+      ab[x.key] = y.key; ba[y.key] = x.key; n++;
+    }
+    return n > 0 && Object.keys(ab).length > 1;
   }
 
   /* ── 15. 값 가리기 (외부 AI 에 금형·모델·메이커·작업자·로트 이름을 보내지 않음) ──
@@ -860,7 +1165,16 @@
         return (D.mask ? A(D.mask, r.label) : r.label) + ' ' + pctText(r.rate, 2) + '(작업 ' + fmtNum(r.qty) + (r.small ? ', 표본 적음' : '') + ')';
       }).join(', ') + (D.cat && g.rows.length > rows.length ? ' 외 ' + (g.rows.length - rows.length) + '개' : ''));
     }
-    ['season', 'die', 'maker', 'spec', 'model', 'worker', 'main', 'mainRange', 'cushion', 'cushionRange', 'wear'].forEach(function (d) { dimLine(d); });
+    ['season', 'die', 'maker', 'spec', 'model', 'worker', 'lot', 'main', 'mainRange', 'mainStd', 'mainDev', 'cushion', 'cushionRange', 'cushionStd', 'cushionDev', 'wear'].forEach(function (d) { dimLine(d); });
+    if (an.std && an.std.has) {
+      L.push('- 압력 작업표준(' + an.std.label + '별 기준 ± 허용)보다 낮은 작업: Main ' + an.alerts.filter(function (a) { return a.kind === 'main'; }).length + '건, 쿠션 ' + an.alerts.filter(function (a) { return a.kind === 'cushion'; }).length + '건' +
+        (an.std.zeroShare >= 0.9 ? ' (압력 칸 값이 거의 모두 기준과 같음 — 작업일보에 실제 값이 아니라 기준(설정) 값을 적은 것으로 보임)' : ''));
+    }
+    if (an.repairs && an.repairs.length) {
+      L.push('- 설비(Press) 수선 전후 ' + S.windowDays + '일 불량률: ' + an.repairs.map(function (m) {
+        return m.equip + ' ' + m.date + ' ' + m.kind + ' 전 ' + pctText(m.before.rate, 2) + '(압력 저하 ' + m.before.lowRows + '행) → 후 ' + pctText(m.after.rate, 2) + '(압력 저하 ' + m.after.lowRows + '행)' + (m.enough ? '' : '(표본 적음)');
+      }).join('; '));
+    }
     if (!an.dims.wear) L.push('- 금형 누적 작업량: 금형 보수·교체 이력이 없어 계산하지 않음');
     var hot = an.hot.list;
     L.push('- 규칙으로 찾은 「불량이 몰린 조건」 ' + hot.length + '건 (기준: 표본 작업 ' + fmtNum(S.minQty) + '개·' + S.minRows + '행 이상, 전체의 ' + S.minLift + '배 이상, 95% 하한도 전체보다 높음)');
@@ -883,7 +1197,7 @@
     L.push('1. 한 줄 요약 (지금 불량률과 목표의 차이)');
     L.push('2. 4M(사람·설비/금형·소재·방법)과 계절로 나눠, 불량이 몰린 조건과 근거 숫자 (조건마다 [사실]의 숫자를 그대로 인용)');
     L.push('3. 원인 추정 — 소재 문제 / 프레스 압력 문제 / 금형 보수 시점 가운데 어디에 가까운지, 각각 「추정」으로');
-    L.push('4. 현장에서 확인할 것 (조건마다 2~3개: 소재 성적서·로트, 압력 설정값과 실제값, 금형 마모·보수 기록 등)');
+    L.push('4. 현장에서 확인할 것 (조건마다 2~3개: 소재 성적서·로트, 압력 설정값과 실제값, 금형 마모·보수 기록, 설비 수선 기록 등)');
     L.push('5. 불량률을 목표 쪽으로 낮추기 위해 다음 달에 해 볼 것 (데이터로 효과를 다시 잴 수 있는 것만)');
     L.push('확실하지 않은 것은 「확인 필요」라고 적어줘.');
     var text = L.join('\n');
@@ -904,7 +1218,7 @@
     an.months.forEach(function (m) { L.push('  - ' + monthLabel(m.key) + ': 작업 ' + fmtNum(m.qty) + ' · 불량 ' + fmtNum(m.cnt) + ' · ' + pctText(m.rate, 2) + (m.overTarget ? ' (목표 초과)' : '')); });
     L.push('');
     L.push('3. 금형·소재별 불량률 (작업량 가중, 기대보다 많은 불량 순)');
-    ['die', 'maker', 'spec', 'model'].forEach(function (d) {
+    ['die', 'maker', 'lot', 'spec', 'model'].forEach(function (d) {
       var g = an.dims[d]; if (!g) return;
       L.push('  [' + DIMS[d].label + ']');
       g.rows.slice(0, 8).forEach(function (r) { L.push('  - ' + r.label + ': 작업 ' + fmtNum(r.qty) + ' · 불량 ' + fmtNum(r.cnt) + ' · ' + pctText(r.rate, 2) + (r.small ? ' (표본 적음)' : '')); });
@@ -923,9 +1237,24 @@
     an.dies.filter(function (d) { return d.threshold != null; }).forEach(function (d) {
       L.push('  - 참고: ' + d.die + ' 은 과거 보수 후 누적 ' + fmtNum(d.threshold) + '개 구간부터 불량률이 보수 직후(' + pctText(d.fresh, 2) + ')의 ' + S.minLift + '배 이상이었습니다. 지금 누적 ' + fmtNum(d.cumNow) + '개.');
     });
+    L.push('');
+    L.push('6. 압력 작업표준 대비 · 설비(Press) 수선');
+    if (!an.std || !an.std.has) L.push('  - 모델(금형)별 압력 작업표준을 넣지 않아 기준 대비를 보지 않았습니다(설정에서 넣을 수 있습니다).');
+    else {
+      L.push('  - ' + an.std.label + '별 기준 ± 허용보다 낮은 작업(설비보전·공무팀 전파 대상): Main ' + an.alerts.filter(function (a) { return a.kind === 'main'; }).length + '건 · 쿠션 ' + an.alerts.filter(function (a) { return a.kind === 'cushion'; }).length + '건');
+      ['mainStd', 'cushionStd'].forEach(function (d) {
+        var g = an.dims[d]; if (!g) return;
+        L.push('  - ' + DIMS[d].label + ': ' + g.rows.map(function (r) { return r.label + ' ' + pctText(r.rate, 2) + '(작업 ' + fmtNum(r.qty) + (r.small ? ', 표본 적음' : '') + ')'; }).join(', '));
+      });
+      if (an.std.zeroShare >= 0.9) L.push('  - 압력 칸 값이 거의 모두 기준과 같습니다. 작업일보에 실제 압력을 적기 시작하면 기준 대비 저하를 볼 수 있습니다.');
+    }
+    if (an.repairs && an.repairs.length) an.repairs.forEach(function (m) {
+      L.push('  - ' + m.equip + ' ' + m.date + ' ' + m.kind + (m.note ? '(' + m.note + ')' : '') + ': 전 ' + S.windowDays + '일 ' + pctText(m.before.rate, 2) + ' · 압력 저하 ' + m.before.lowRows + '행 → 후 ' + pctText(m.after.rate, 2) + ' · 압력 저하 ' + m.after.lowRows + '행' + (m.enough ? '' : ' (표본 적음)'));
+    });
+    else L.push('  - 설비 수선 이력이 없습니다(설정에서 넣을 수 있습니다).');
     if (aiText && str(aiText)) {
       L.push('');
-      L.push('6. AI 분석 의견 (검토 후 사용)');
+      L.push('7. AI 분석 의견 (검토 후 사용)');
       str(aiText).split('\n').forEach(function (s) { L.push('  ' + s); });
     }
     return L.join('\n');
@@ -947,17 +1276,18 @@
   }
   function recordsToAoa(records, types) {
     types = types || typeList(records);
-    var aoa = [['작업일자', '작업자', 'Main 압력', '쿠션 압력', '금형', '작업모델', '소재 메이커', '소재규격', '소재 로트', '작업수량', '불량수량', '불량률(%)'].concat(types).concat(['비고', '원본 파일'])];
+    var aoa = [['작업일자', '작업자', 'Main 압력', '쿠션 압력', '금형', '작업모델', '소재 메이커', '소재 로트', '소재규격', '작업수량', '불량수량', '불량률(%)'].concat(types).concat(['Main 기준', 'Main − 기준', '쿠션 기준', '쿠션 − 기준', '설비', '비고', '원본 파일'])];
     (records || []).forEach(function (r) {
-      aoa.push([r.date, r.worker, r.main, r.cushion, r.die, r.model, r.maker, r.spec, r.lot, r.qty, r.defect, round(r.defect / r.qty * 100, 2)]
-        .concat(types.map(function (t) { return (r.types && r.types[t]) || 0; })).concat([r.note, r.file]));
+      aoa.push([r.date, r.worker, r.main, r.cushion, r.die, r.model, r.maker, r.lot, r.spec, r.qty, r.defect, round(r.defect / r.qty * 100, 2)]
+        .concat(types.map(function (t) { return (r.types && r.types[t]) || 0; }))
+        .concat([r.mainStd == null ? '' : r.mainStd, r.mainDev == null ? '' : round(r.mainDev, 2), r.cushionStd == null ? '' : r.cushionStd, r.cushionDev == null ? '' : round(r.cushionDev, 2), r.press || '', r.note, r.file]));
     });
     return aoa;
   }
 
   /* ── 18. 저장 형식 ─────────────────────────────────────────── */
   function emptyDb() {
-    return { schemaVersion: SCHEMA_VERSION, records: [], files: [], settings: cleanSettings({}), maint: [], aliases: {}, mask: true, aiNotes: {}, sample: false };
+    return { schemaVersion: SCHEMA_VERSION, records: [], files: [], settings: cleanSettings({}), maint: [], stds: cleanStds({}), repairs: [], aliases: {}, mask: true, aiNotes: {}, sample: false };
   }
   function restoreDb(o) {
     var db = emptyDb();
@@ -970,6 +1300,8 @@
     if (Array.isArray(o.files)) db.files = o.files;
     db.settings = cleanSettings(o.settings || {});
     db.maint = cleanMaint(o.maint);
+    db.stds = cleanStds(o.stds);
+    db.repairs = cleanRepairs(o.repairs);
     if (o.aliases && typeof o.aliases === 'object') Object.keys(MASK_CATS).forEach(function (c) { var a = assignAliases(o.aliases, c, []); if (Object.keys(a).length) db.aliases[c] = a; });
     if (o.mask === false) db.mask = false;
     if (o.aiNotes && typeof o.aiNotes === 'object') db.aiNotes = o.aiNotes;
@@ -983,6 +1315,8 @@
     matchField: matchField, matchType: matchType, detectColumns: detectColumns, parseRows: parseRows, parseSheet: parseSheet, pickSheet: pickSheet, headerSignature: headerSignature,
     mergeRecords: mergeRecords, sortRecords: sortRecords, monthsOf: monthsOf, monthCoverage: monthCoverage, dateRange: dateRange,
     cleanSettings: cleanSettings, cleanMaint: cleanMaint, parseMaintText: parseMaintText, computeWear: computeWear,
+    cleanStds: cleanStds, parseStdText: parseStdText, suggestStds: suggestStds, stdOf: stdOf, devOf: devOf, REPAIR_KINDS: REPAIR_KINDS, cleanRepairs: cleanRepairs, parseRepairText: parseRepairText, aoaToText: aoaToText,
+    stdSummary: stdSummary, pressureAlerts: pressureAlerts, alertText: alertText, alertsToAoa: alertsToAoa, stdToAoa: stdToAoa, repairEffects: repairEffects, sameGrouping: sameGrouping,
     aggregate: aggregate, typeList: typeList, metricLabel: metricLabel, wilson: wilson, niceStep: niceStep, makeBins: makeBins, binOf: binOf,
     buildContext: buildContext, dimValue: dimValue, dimAvailable: dimAvailable, groupBy: groupBy, crossTab: crossTab, trend: trend,
     findHotspots: findHotspots, m4Text: m4Text, condText: condText, overlapText: overlapText, hotEvidence: hotEvidence, maintEffects: maintEffects, dieStatus: dieStatus, analyze: analyze,

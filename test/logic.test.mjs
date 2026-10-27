@@ -38,10 +38,10 @@ test('제목·빈 줄 아래 머리행을 찾고 제출 글의 10개 항목을 �
   assert.deepEqual(d.missing, []);
 });
 test('열 이름이 달라도 찾음 — 일자·Main 압력·쿠션압력·금형번호·모델·메이커·규격, 단위·괄호 무시', () => {
-  const d = L.detectColumns([Sample.HEAD_B, ['2026-04-01', '작업자A', 200, 50, 'D', 'M', 'K', 'S', 100, 1, 1, 0, 0, '']]);
+  const d = L.detectColumns([Sample.HEAD_B, ['2026-04-01', '작업자A', 200, 50, 'D', 'M', 'K', 'K-2604', 'S', 100, 1, 1, 0, 0, '']]);
   assert.equal(d.headerRow, 0);
   assert.equal(d.map.date, 0); assert.equal(d.map.main, 2); assert.equal(d.map.cushion, 3); assert.equal(d.map.die, 4);
-  assert.equal(d.map.model, 5); assert.equal(d.map.maker, 6); assert.equal(d.map.spec, 7);
+  assert.equal(d.map.model, 5); assert.equal(d.map.maker, 6); assert.equal(d.map.lot, 7, 'LOT No → 소재 로트'); assert.equal(d.map.spec, 8);
   assert.deepEqual(d.typeCols.map(x => x.type), ['Crack', '주름', '기타']);
   assert.equal(L.matchField('Main 압력 (MPa)'), 'main');
   assert.equal(L.matchField('쿠션 설정압'), 'cushion');
@@ -172,7 +172,7 @@ for (const f of SB.files) {
   assert.equal(p.warnings.length, 0, f.fileName + ' 경고');
   SRECS = L.mergeRecords(SRECS, p.records).records;
 }
-const CTX = L.buildContext(SRECS, { maint: SB.maint });
+const CTX = L.buildContext(SRECS, { maint: SB.maint, stds: SB.stds, repairs: SB.repairs });
 const AN = L.analyze(CTX, 'all');
 test('샘플 — 12개 파일 1,130행 모두, 빠진 달 없음, 불량 합계가 원본과 같음', () => {
   assert.equal(SRECS.length, SB.rows.length);
@@ -256,7 +256,8 @@ test('가리기 — 금형·모델·메이커·작업자 이름이 프롬프트�
   const plain = L.buildAiPrompt(AN);
   assert.ok(plain.includes('DIE-B01'));
   const nums = s => s.replace(/(금형|모델|메이커|작업자|로트)\d+/g, 'X').replace(/\n금형·모델[^\n]*/, '').match(/\d[\d,.]*/g).join(' ');
-  assert.equal(nums(INFO.prompt), nums(plain.replace(/DIE-[A-Z]\d+|SMP-[A-Z]\d+|소재사[A-C]|작업자[A-E]/g, 'X')));
+  assert.equal(nums(INFO.prompt), nums(plain.replace(/DIE-[A-Z]\d+|SMP-[A-Z]\d+|소재사[A-C]|작업자[A-E]|[A-C]-\d{4}/g, 'X')));
+  assert.ok(!/[A-C]-\d{4}/.test(INFO.prompt), '소재 로트 이름도 가림');
 });
 test('프롬프트 — 사실만·추정 표시·목표·4M 요청이 들어 있음', () => {
   assert.match(INFO.prompt, /숫자를 새로 만들거나 바꾸지 말아줘/);
@@ -284,12 +285,159 @@ test('안전망 — 남은 이름을 찾음, 더 긴 다른 이름 속은 아님
   assert.deepEqual(L.findLeaks('수량 12', { die: { '12': '금형1' } }), [], '짧은 숫자 이름은 숫자와 헷갈려 검사하지 않음');
 });
 
+console.log('3차 반영 — 소재 메이커·규격 · 소재 lot · 압력 작업표준 · 압력 저하 전파 · 설비 수선');
+test('두 줄 머리 — 윗줄 「소재」(가로 병합) 아래 「메이커」「규격」이면 메이커·규격을 제자리로 (전에는 규격 칸에 메이커 값)', () => {
+  // 작업일자·금형처럼 세로로 병합된 칸은 아랫줄이 비고, 「압력」「소재」는 가로로 병합된 모양
+  const aoa = [
+    ['■ 작업일보'],
+    ['작업일자', '작업자', '압력', null, '금형', '작업모델', '소재', null, null, '작업수량', '불량수량'],
+    [null, null, 'Main', '쿠션', null, null, '메이커', 'lot', '규격', null, null],
+    ['2026-01-05', '작업자A', 200, 50, 'D-1', 'M-1', '소재사A', 'A-2601', 'STS304 0.8t', 1000, 20],
+    ['2026-01-05', '작업자B', 210, 52, 'D-2', 'M-2', '소재사B', 'B-2601', 'STS430 1.0t', 500, 5]
+  ];
+  const p = L.parseSheet(aoa);
+  assert.equal(p.det.headerRow, 2); assert.equal(p.det.groupRow, 1);
+  assert.deepEqual([p.det.map.main, p.det.map.cushion, p.det.map.maker, p.det.map.lot, p.det.map.spec], [2, 3, 6, 7, 8]);
+  assert.equal(p.records.length, 2);
+  assert.deepEqual(p.records.map(r => [r.maker, r.lot, r.spec, r.main, r.cushion]), [['소재사A', 'A-2601', 'STS304 0.8t', 200, 50], ['소재사B', 'B-2601', 'STS430 1.0t', 210, 52]]);
+  const ctx = L.buildContext(p.records);
+  assert.deepEqual(L.groupBy(ctx, 'maker', 'all', 'order').rows.map(r => r.label), ['소재사A', '소재사B']);
+  assert.deepEqual(L.groupBy(ctx, 'spec', 'all', 'order').rows.map(r => r.label), ['STS304 0.8t', 'STS430 1.0t']);
+  // 자료 줄을 아랫머리로 잘못 붙이지 않음(한 줄 머리 작업일보는 그대로)
+  assert.equal(L.detectColumns(TINY).headerRow, 2);
+});
+test('압력 칸 이름 — 「기준·표준」은 작업표준 칸, 「설정압」은 지금처럼 압력 값, 설정·실제가 둘 다 있으면 실제를 압력으로', () => {
+  assert.equal(L.matchField('Main 압력 기준'), 'mainSpec'); assert.equal(L.matchField('쿠션 압력(표준)'), 'cushionSpec');
+  assert.equal(L.matchField('쿠션 설정압'), 'cushion'); assert.equal(L.matchField('호기'), 'press');
+  const aoa = [['작업일자', '금형', 'Main 압력', null, '작업수량', '불량수량'], [null, null, '설정', '실제', null, null], ['2026-01-05', 'D-1', 235, 214, 100, 2]];
+  const p = L.parseSheet(aoa);
+  assert.equal(p.records[0].main, 214); assert.equal(p.records[0].mainSpec, 235);
+  assert.ok(p.det.warnings.some(w => w.includes('실제 값')));
+});
+const FILE_READ = (() => {
+  // 리포의 samples/*.xlsx 를 앱과 같은 길로 다시 읽기 — 내보낸 파일의 칸 순서가 맞는지까지 봄
+  const fs = require('fs'), path = require('path');
+  const dir = path.join(path.dirname(require('url').fileURLToPath(import.meta.url)), '..', 'samples');
+  let recs = [];
+  fs.readdirSync(dir).filter(n => n.startsWith('작업일보_샘플_')).sort().forEach(n => {
+    const wb = XLSX.read(fs.readFileSync(path.join(dir, n)), { type: 'buffer', cellDates: true });
+    recs = L.mergeRecords(recs, L.parseSheet(XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: null }), { fileName: n }).records).records;
+  });
+  return recs;
+})();
+test('② 항목별 — 소재 메이커·소재 lot·소재규격 표가 원본 값으로 따로 센 것과 같음(서로 바뀌지 않음, 샘플 xlsx 파일도)', () => {
+  const by = (rows, k) => { const m = {}; rows.forEach(r => { const x = m[r[k]] || (m[r[k]] = { qty: 0, d: 0 }); x.qty += r.qty; x.d += r.defect; }); return m; };
+  [['maker', SB.rows], ['spec', SB.rows], ['lot', SB.rows]].forEach(([k, rows]) => {
+    const want = by(rows, k), g = L.groupBy(CTX, k, 'all', 'order');
+    assert.deepEqual(g.rows.map(r => r.label).sort(), Object.keys(want).sort(), k + ' 이름');
+    g.rows.forEach(r => { assert.equal(r.qty, want[r.label].qty, k + ' ' + r.label); assert.equal(r.cnt, want[r.label].d); });
+  });
+  assert.ok(L.groupBy(CTX, 'maker').rows.every(r => /^소재사[A-C]$/.test(r.label)));
+  assert.ok(L.groupBy(CTX, 'spec').rows.every(r => /^STS\d{3} \d\.\dt$/.test(r.label)));
+  assert.equal(FILE_READ.length, SB.rows.length);
+  const key = r => r.date + '|' + r.die + '|' + r.qty + '|' + r.defect;
+  const orig = {}; SB.rows.forEach(r => { orig[key(r)] = r; });
+  FILE_READ.forEach(r => { const o = orig[key(r)]; assert.ok(o, key(r)); assert.deepEqual([r.maker, r.lot, r.spec], [o.maker, o.lot, o.spec], key(r)); });
+});
+test('같은 행 묶음 알림 — 샘플은 금형마다 소재규격이 하나라 소재규격 표 = 금형 표, 메이커는 아님', () => {
+  assert.equal(L.sameGrouping(CTX, 'spec', 'die'), true);
+  assert.equal(L.sameGrouping(CTX, 'spec', 'model'), true);
+  assert.equal(L.sameGrouping(CTX, 'maker', 'die'), false);
+  assert.equal(L.sameGrouping(CTX, 'lot', 'maker'), false, '로트는 메이커보다 잘게 나뉨');
+  const d = L.groupBy(CTX, 'die', 'all', 'order').rows.map(r => r.qty).sort(), sp = L.groupBy(CTX, 'spec', 'all', 'order').rows.map(r => r.qty).sort();
+  assert.deepEqual(d, sp);
+});
+test('소재 lot — 메이커·달마다 로트, 심어 둔 로트 A-2607 이 「불량이 몰린 조건」에 걸리고 메이커 겹침이 붙음', () => {
+  const g = L.groupBy(CTX, 'lot', 'all', 'rate');
+  assert.equal(g.rows.length, 36);
+  const h = AN.hot.list.find(x => x.parts.length === 1 && x.parts[0].dim === 'lot' && x.parts[0].key === Sample.BAD_LOT);
+  assert.ok(h, AN.hot.list.map(x => L.condText(x.parts)).join(' / '));
+  assert.ok(h.overlap.some(o => o.dim === 'maker' && o.label === '소재사A'));
+  const july = L.groupBy(L.buildContext(SRECS, { from: '2026-07-01', to: '2026-07-31' }), 'lot', 'Crack', 'rate').rows;
+  assert.equal(july[0].key, Sample.BAD_LOT, '7월 Crack 1위 로트');
+});
+test('작업표준 표 — 붙여 넣기(머리 줄·탭·쉼표·못 읽은 줄), 허용 비우면 0, 작업일보의 기준 칸이 표보다 먼저', () => {
+  const r = L.parseStdText('작업모델\tMain 기준\tMain 허용\t쿠션 기준\t쿠션 허용\nM-1\t200\t10\t50\t5\nM-2,210,,52,\n\nM-3\t없음\t\t\t\nM-1\t999\t1\t1\t1');
+  assert.deepEqual(r.bad, [5]);
+  assert.deepEqual(r.stds.rows.map(x => [x.key, x.main, x.mainTol, x.cushion, x.cushionTol]), [['M-1', 200, 10, 50, 5], ['M-2', 210, null, 52, null]]);
+  const st = L.stdOf(r.stds, { model: 'M-2', main: 205 });
+  assert.equal(st.main, 210); assert.equal(st.mainTol, 0); assert.equal(st.mainFrom, '표');
+  assert.equal(L.stdOf(r.stds, { model: 'M-2', mainSpec: 230 }).main, 230, '칸 값이 먼저');
+  assert.equal(L.stdOf(L.cleanStds({ by: 'die', rows: [{ key: 'D-1', main: 100 }] }), { die: 'D-1', model: 'M-1' }).main, 100, '금형으로 찾기');
+  const dv = L.devOf(r.stds, { model: 'M-1', main: 190, cushion: 44 });
+  assert.equal(dv.mainDev, -10); assert.equal(dv.mainLow, false, '허용 폭과 같으면 저하 아님'); assert.equal(dv.cushionLow, true);
+});
+test('기준 대비 — 샘플: 쿠션 기준보다 높게 세팅한 작업의 불량률이 높고, 모델별 표가 기준·실제를 따로 보여 줌', () => {
+  const g = AN.dims.cushionStd;
+  const hi = g.rows.find(r => r.key === 'high'), ok = g.rows.find(r => r.key === 'ok');
+  assert.ok(hi.rate > ok.rate * 1.5, hi.rate + ' vs ' + ok.rate);
+  assert.equal(AN.std.cushion.length, 5);
+  const b01 = AN.std.main.find(x => x.key === 'SMP-H210');
+  assert.equal(b01.std, 235); assert.equal(b01.tol, 15);
+  assert.ok(Math.abs(b01.devMean) < 3, '평소에는 기준 둘레: ' + b01.devMean);
+  assert.ok(AN.dims.mainDev && AN.dims.cushionDev);
+  // Main 은 대조군 — 기준보다 낮아도 불량률이 뚜렷이 오르지 않음
+  const mlow = AN.dims.mainStd.rows.find(r => r.key === 'low');
+  assert.ok(mlow.rate < AN.overall.rate * 1.3);
+});
+test('작업일보 압력 값이 기준 값 그대로여도 돎 — 차이 0 · 전파 0 · 「기준 값을 적은 것」 표시', () => {
+  const same = SRECS.map(r => Object.assign({}, r, { main: SB.stds.rows.find(x => x.key === r.model).main, cushion: SB.stds.rows.find(x => x.key === r.model).cushion }));
+  const sug = L.suggestStds(same, 'model');
+  assert.deepEqual(sug.rows.map(x => [x.key, x.main, x.cushion]), SB.stds.rows.map(x => [x.key, x.main, x.cushion]).sort());
+  const an = L.analyze(L.buildContext(same, { stds: SB.stds }), 'all');
+  assert.equal(an.alerts.length, 0); assert.equal(an.std.zeroShare, 1);
+  assert.match(L.buildAiPrompt(an), /기준\(설정\) 값을 적은 것으로 보임/);
+  assert.match(L.buildReport(an), /실제 압력을 적기 시작하면/);
+  assert.equal(L.analyze(L.buildContext(SRECS), 'all').std.has, false, '작업표준이 없으면 기준 대비는 비어 있음');
+});
+test('압력 저하 전파 목록 — 기준 − 허용보다 낮은 행만, 심어 둔 두 번의 저하가 한 묶음으로, 글자·엑셀', () => {
+  const al = AN.alerts;
+  al.forEach(a => assert.ok(a.dev < -a.tol, a.date + ' ' + a.dev));
+  const cu = al.filter(a => a.kind === 'cushion'), inDrop = cu.filter(a => a.date >= Sample.CUSHION_DROP.from && a.date <= Sample.CUSHION_DROP.to);
+  assert.ok(inDrop.length >= 25 && inDrop.length / cu.length > 0.6, inDrop.length + ' / ' + cu.length);
+  const mn = al.filter(a => a.kind === 'main' && a.date >= Sample.MAIN_DROP.from && a.date <= Sample.MAIN_DROP.to);
+  assert.ok(mn.length >= 10);
+  const t = L.alertText(al, { from: AN.from, to: AN.to });
+  assert.match(t, /^\[설비보전·공무팀 전파\] Hydro press 압력 저하 \d+건/);
+  assert.match(t, /■ 쿠션 압력 — \d+건, [^\n]*2026-05-11~2026-05-21/);
+  assert.match(t, /■ Main 압력 — \d+건, [^\n]*2026-08-03~2026-08-07/);
+  assert.equal(L.alertsToAoa(al).length, al.length + 1);
+  assert.match(L.alertText([], { from: 'a', to: 'b' }), /낮은 압력이 없습니다/);
+});
+test('설비(Press) 수선 이력 — 붙여 넣기, 수선 뒤 압력 저하·주름이 줄어듦, 설비 칸이 있으면 같은 설비만', () => {
+  const r = L.parseRepairText('설비\t일자\t구분\t내용\nHydro press\t2026-05-22\t부품교체\t씰 교체\n\t2026/06/01\t점검\n2호기\t어제\t수선');
+  assert.equal(r.items.length, 2); assert.deepEqual(r.bad, [4]);
+  assert.equal(r.items[1].equip, '프레스', '설비 칸 비면 「프레스」'); assert.equal(r.items[0].kind, '부품교체');
+  const e = AN.repairs.find(x => x.date === '2026-05-22');
+  assert.ok(e.before.lowRows > 10 * Math.max(1, e.after.lowRows) / 2 && e.after.lowRows < 5, e.before.lowRows + ' → ' + e.after.lowRows);
+  assert.ok(e.before.types['주름'] / e.before.qty > e.after.types['주름'] / e.after.qty * 1.3, '주름 줄어듦');
+  assert.ok(e.before.cushionDev < e.after.cushionDev - 3, '쿠션 기준 대비 회복: ' + e.before.cushionDev + ' → ' + e.after.cushionDev);
+  const m = AN.repairs.find(x => x.date === '2026-08-10');
+  assert.ok(m.before.mainDev < m.after.mainDev - 2, 'Main 기준 대비 회복: ' + m.before.mainDev + ' → ' + m.after.mainDev);
+  // 설비 칸이 있는 작업일보: 1호기 수선은 1호기 작업만
+  const two = [{ date: '2026-01-05', die: 'D', qty: 100, defect: 9, press: '1호기', key: 'a' }, { date: '2026-01-06', die: 'D', qty: 100, defect: 1, press: '1호기', key: 'b' }, { date: '2026-01-05', die: 'D', qty: 100, defect: 0, press: '2호기', key: 'c' }];
+  const ef = L.repairEffects(L.buildContext(two, { repairs: [{ equip: '1호기', date: '2026-01-06', kind: '수선' }, { equip: '9호기', date: '2026-01-06' }] }), 'all');
+  near(ef[0].before.rate, 0.09); near(ef[0].after.rate, 0.01);
+  assert.equal(ef[1].matched, false, '작업일보에 없는 설비');
+  assert.equal(L.aoaToText([['설비', '일자'], ['P', new Date('2026-05-22T00:00:00')]]), '설비\t일자\nP\t2026-05-22');
+});
+test('프롬프트·보고서·저장 — 작업표준·전파·수선이 들어가고, 수선 내용(자유 글)은 프롬프트에 넣지 않음', () => {
+  assert.match(INFO.prompt, /압력 작업표준\(작업모델별 기준 ± 허용\)보다 낮은 작업: Main \d+건, 쿠션 \d+건/);
+  assert.match(INFO.prompt, /설비\(Press\) 수선 전후 30일 불량률: [^\n]*Hydro press 2026-05-22 부품교체 전 [\d.]+%\(압력 저하 \d+행\)/);
+  assert.ok(!/누유|씰 교체/.test(INFO.prompt));
+  const db = L.restoreDb({ records: [], stds: { by: 'die', rows: [{ key: 'D', main: '200', mainTol: 'x' }, { key: '' }] }, repairs: [{ date: '2026-01-01', kind: '교체' }, { date: 'x' }] });
+  assert.deepEqual(db.stds, { by: 'die', rows: [{ key: 'D', main: 200, mainTol: null, cushion: null, cushionTol: null }] });
+  assert.deepEqual(db.repairs, [{ equip: '프레스', date: '2026-01-01', kind: '부품교체', note: '' }]);
+  assert.deepEqual(L.emptyDb().stds, { by: 'model', rows: [] });
+});
+
 console.log('보고서 · 내보내기 · 저장');
 test('보고서 — 총괄·월별·금형·소재·조건·보수 절, AI 의견은 넣을 때만', () => {
   const t = L.buildReport(AN);
-  ['1. 총괄', '2. 월별 불량률', '3. 금형·소재별', '4. 불량이 몰린 조건', '5. 금형 보수·교체'].forEach(s => assert.ok(t.includes(s), s));
-  assert.ok(!t.includes('6. AI'));
-  assert.ok(L.buildReport(AN, '요약: 확인 필요').includes('6. AI 분석 의견'));
+  ['1. 총괄', '2. 월별 불량률', '3. 금형·소재별', '4. 불량이 몰린 조건', '5. 금형 보수·교체', '6. 압력 작업표준 대비 · 설비(Press) 수선'].forEach(s => assert.ok(t.includes(s), s));
+  assert.ok(!t.includes('7. AI'));
+  assert.ok(L.buildReport(AN, '요약: 확인 필요').includes('7. AI 분석 의견'));
+  assert.match(t, /쿠션 실린더 씰 교체/);
   assert.ok(t.includes('전 기록 없음(데이터 시작 전)'));
 });
 test('엑셀 표 — 묶음표 행 수·전체 줄, 행 목록 유형 칸', () => {
